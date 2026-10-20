@@ -4,7 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.DngCreator
-import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.CaptureResult
 import android.media.ExifInterface
 import android.media.Image
 import android.net.Uri
@@ -33,7 +33,7 @@ class ImageSaver(private val context: Context) {
     /** Writes [rawImage] as a DNG and always closes it, even on failure. */
     suspend fun saveDng(
         rawImage: Image,
-        result: TotalCaptureResult,
+        result: CaptureResult,
         characteristics: CameraCharacteristics,
         orientationDegrees: Int,
         baseName: String,

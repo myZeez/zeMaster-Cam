@@ -7,11 +7,16 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
+import android.graphics.Typeface
+import android.view.Gravity
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -23,6 +28,7 @@ import androidx.lifecycle.lifecycleScope
 import com.zeez.zecam.camera.CameraController
 import com.zeez.zecam.camera.CameraController.Mode
 import com.zeez.zecam.camera.ImageSaver
+import com.zeez.zecam.camera.Lens
 import com.zeez.zecam.camera.VideoRecorder
 import com.zeez.zecam.databinding.ActivityMainBinding
 import com.zeez.zecam.hdr.ExifCopier
@@ -64,6 +70,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private var processing = Processing.NONE
+    private lateinit var currentLens: Lens
+    private var shownActivePhysicalId: String? = null
 
     private val requiredPermissions: Array<String> =
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
@@ -93,7 +101,13 @@ class MainActivity : AppCompatActivity() {
         camera = CameraController(this)
         saver = ImageSaver(applicationContext)
         controlsPanel = ManualControlsPanel(binding) { camera.applySettings(it) }
-        camera.liveListener = { controlsPanel.onLiveValues(it) }
+        camera.liveListener = { values ->
+            controlsPanel.onLiveValues(values)
+            if (values.activePhysicalId != shownActivePhysicalId) {
+                shownActivePhysicalId = values.activePhysicalId
+                if (cameraStarted) binding.infoText.text = infoLine(camera.info)
+            }
+        }
 
         val basePadding = (24 * resources.displayMetrics.density).toInt()
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
@@ -144,6 +158,10 @@ class MainActivity : AppCompatActivity() {
             updateModeUi()
         }
 
+        val savedLens = prefs.getString(PREF_LENS, null)
+        currentLens = camera.lenses.firstOrNull { it.key == savedLens } ?: camera.lenses.first()
+        buildLensButtons()
+
         updateModeUi()
         if (!hasPermissions()) permissionLauncher.launch(requiredPermissions)
     }
@@ -171,6 +189,50 @@ class MainActivity : AppCompatActivity() {
 
     private fun isGranted(permission: String) =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
+
+    private fun buildLensButtons() {
+        val gap = (6 * resources.displayMetrics.density).toInt()
+        binding.lensRow.removeAllViews()
+        camera.lenses.forEach { lens ->
+            val button = TextView(this).apply {
+                text = lens.label
+                setBackgroundResource(R.drawable.auto_button_bg)
+                setTextColor(ContextCompat.getColorStateList(this@MainActivity, R.color.auto_button_text))
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(gap * 2, gap, gap * 2, gap)
+                tag = lens.key
+                setOnClickListener { switchLens(lens) }
+            }
+            val params = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginStart = gap
+                marginEnd = gap
+            }
+            binding.lensRow.addView(button, params)
+        }
+        refreshLensButtons()
+    }
+
+    private fun refreshLensButtons() {
+        for (i in 0 until binding.lensRow.childCount) {
+            val child = binding.lensRow.getChildAt(i)
+            child.isSelected = child.tag == currentLens.key
+        }
+    }
+
+    private fun switchLens(lens: Lens) {
+        val busy = videoRecorder?.isRecording == true || captureJob?.isActive == true
+        if (lens == currentLens || busy) return
+        currentLens = lens
+        getPreferences(MODE_PRIVATE).edit().putString(PREF_LENS, lens.key).apply()
+        refreshLensButtons()
+        stopCamera()
+        startCameraIfReady()
+    }
 
     private fun switchMode() {
         if (videoRecorder?.isRecording == true) return
@@ -206,7 +268,8 @@ class MainActivity : AppCompatActivity() {
 
         cameraJob = lifecycleScope.launch {
             try {
-                val info = camera.selectBackCamera()
+                shownActivePhysicalId = null
+                val info = camera.selectLens(currentLens, forVideo = mode == Mode.VIDEO)
                 rawAvailable = info.rawSize != null
                 updateModeUi()
                 controlsPanel.bind(camera.capabilities)
@@ -247,12 +310,32 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun infoLine(info: CameraController.Info): String {
-        val head = getString(R.string.app_name) + "  ·  Cam ${info.cameraId}  ·  ${info.hardwareLevel}  ·  "
+        val lens = info.lens
+        val viaZoom = mode == Mode.VIDEO && lens.physicalId != null
+        val source = when {
+            viaZoom -> "cam ${lens.cameraId} zoom"
+            lens.physicalId != null -> "cam ${lens.cameraId}/fisik ${lens.physicalId}"
+            else -> "cam ${lens.cameraId}"
+        }
+        val head = getString(R.string.app_name) + "  ·  ${lens.label} ${lens.equivalentFocalMm}mm ($source)  ·  " +
+            "${info.hardwareLevel}  ·  "
         return if (mode == Mode.VIDEO) {
-            head + "VIDEO ${info.videoSize.width}×${info.videoSize.height} ${CameraController.VIDEO_FPS}fps HEVC"
+            head + "VIDEO ${info.videoSize.width}×${info.videoSize.height} ${CameraController.VIDEO_FPS}fps HEVC" +
+                (if (viaZoom) activeLensNote(lens) else "")
         } else {
             val raw = info.rawSize?.let { "  ·  RAW ${it.width}×${it.height}" } ?: ""
             head + "JPEG ${info.jpegSize.width}×${info.jpegSize.height}" + raw
+        }
+    }
+
+    /** In zoom-ratio video the HAL picks the lens; say which one it really is using. */
+    private fun activeLensNote(selected: Lens): String {
+        val active = shownActivePhysicalId ?: return "  ·  aktif: ?"
+        val activeLens = camera.lenses.firstOrNull { it.physicalId == active }
+        return if (activeLens == selected) {
+            "  ·  aktif: ${selected.label} (fisik $active)"
+        } else {
+            "  ·  aktif: crop dari ${activeLens?.label ?: "1×"} (fisik $active)"
         }
     }
 
@@ -459,6 +542,7 @@ class MainActivity : AppCompatActivity() {
     private companion object {
         const val TAG = "zeMaster"
         const val PREF_RAW = "raw_enabled"
+        const val PREF_LENS = "lens"
         const val PREF_PROCESSING = "processing"
         const val MFNR_FRAMES = 6
         // Keeps each handheld frame sharp; brighter scenes simply use their metered shutter.

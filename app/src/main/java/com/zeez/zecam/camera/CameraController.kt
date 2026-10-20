@@ -40,7 +40,7 @@ import kotlin.math.roundToInt
 class CameraController(context: Context) {
 
     data class Info(
-        val cameraId: String,
+        val lens: Lens,
         val hardwareLevel: String,
         val jpegSize: Size,
         val previewSize: Size,
@@ -55,7 +55,8 @@ class CameraController(context: Context) {
     class CaptureOutput(
         val jpeg: ByteArray,
         val raw: Image?,
-        val result: TotalCaptureResult,
+        /** Metadata of the lens that took the shot (the physical camera's, for UW/tele). */
+        val result: CaptureResult,
         val orientationDegrees: Int,
     )
 
@@ -65,6 +66,8 @@ class CameraController(context: Context) {
         val exposureNs: Long?,
         val focusDiopters: Float?,
         val kelvin: Int?,
+        /** For UW/tele video via zoom ratio: the physical camera the HAL is actually using. */
+        val activePhysicalId: String?,
     )
 
     private val cameraManager = context.getSystemService(CameraManager::class.java)
@@ -91,6 +94,16 @@ class CameraController(context: Context) {
     @Volatile
     private var lastAutoTransform: ColorSpaceTransform? = null
     private var lastLivePostMs = 0L
+    // Physical camera the outputs are bound to (UW/tele photos); null = the logical/selected camera.
+    private var streamPhysicalId: String? = null
+    // Zoom ratio on the logical camera, used instead of a physical stream for UW/tele video.
+    private var zoomRatio: Float? = null
+    @Volatile
+    private var lastActivePhysicalId: String? = null
+
+    @Volatile
+    private var physicalResultLogged = false
+    private var failedFrames = 0
 
     // Latest metered values from the preview, used as EV0 for exposure brackets.
     @Volatile
@@ -102,8 +115,11 @@ class CameraController(context: Context) {
 
     var liveListener: ((LiveValues) -> Unit)? = null
 
-    lateinit var cameraId: String
+    val lenses: List<Lens> by lazy { Lens.discover(cameraManager) }
+
+    lateinit var lens: Lens
         private set
+    /** Characteristics of the lens actually in use (the physical camera's, for UW/tele). */
     lateinit var characteristics: CameraCharacteristics
         private set
     lateinit var capabilities: CameraCapabilities
@@ -111,13 +127,20 @@ class CameraController(context: Context) {
     lateinit var info: Info
         private set
 
-    /** Picks the main back camera and the capture/preview sizes; call before [open]. */
-    fun selectBackCamera(): Info {
-        val id = cameraManager.cameraIdList.first { id ->
-            cameraManager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_BACK
-        }
-        val chars = cameraManager.getCameraCharacteristics(id)
+    /**
+     * Picks [selected] and its capture/preview sizes; call before [open].
+     *
+     * Photos from UW/tele stream straight from that physical camera. Video can't: this
+     * MediaTek HAL stops feeding the encoder from a physical stream after the first frame
+     * (encoder buffers are never returned, the whole pipeline stalls). So for [forVideo] the
+     * logical camera is used with a zoom ratio, and the HAL switches to the lens itself.
+     */
+    fun selectLens(selected: Lens, forVideo: Boolean): Info {
+        val viaZoom = forVideo && selected.physicalId != null
+        streamPhysicalId = if (viaZoom) null else selected.physicalId
+        val chars = cameraManager.getCameraCharacteristics(streamPhysicalId ?: selected.cameraId)
+        zoomRatio = if (viaZoom) zoomRatioFor(selected, chars) else null
+        lastActivePhysicalId = null
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
         val jpegSize = CameraSizeUtils.largestSize(map.getOutputSizes(ImageFormat.JPEG))
         val previewSize = CameraSizeUtils.choosePreviewSize(map, jpegSize)
@@ -127,7 +150,8 @@ class CameraController(context: Context) {
             ?.takeIf { rawCapable && it.isNotEmpty() }
             ?.let(CameraSizeUtils::largestSize)
 
-        cameraId = id
+        lens = selected
+        physicalResultLogged = false
         characteristics = chars
         capabilities = CameraCapabilities.from(chars)
         lensShadingMapSupported = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
@@ -137,8 +161,38 @@ class CameraController(context: Context) {
             ?.maxByOrNull { it.lower }
         val videoSize = CameraSizeUtils.chooseVideoSize(map, VIDEO_FRAME_NS)
         val videoPreviewSize = CameraSizeUtils.choosePreviewSize(map, videoSize)
-        info = Info(id, hardwareLevelName(chars), jpegSize, previewSize, rawSize, videoSize, videoPreviewSize)
+        info = Info(selected, hardwareLevelName(chars), jpegSize, previewSize, rawSize, videoSize, videoPreviewSize)
         return info
+    }
+
+    /** Wider-than-main lenses use the logical camera's widest ratio; longer ones their own factor. */
+    private fun zoomRatioFor(lens: Lens, logical: CameraCharacteristics): Float? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val range = logical.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: return null
+        return if (lens.zoomFactor < 1f) range.lower else lens.zoomFactor.coerceIn(range.lower, range.upper)
+    }
+
+    /**
+     * The part of [result] describing the lens in use. For a physical lens behind the logical
+     * camera, the logical result may describe a different sensor, so its own result is used.
+     */
+    private fun lensResult(result: TotalCaptureResult): CaptureResult {
+        val physicalId = streamPhysicalId ?: return result
+        val physical = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            result.physicalCameraTotalResults[physicalId]
+        } else {
+            @Suppress("DEPRECATION")
+            result.physicalCameraResults[physicalId]
+        }
+        if (!physicalResultLogged) {
+            physicalResultLogged = true
+            Log.d(
+                TAG,
+                "Lens ${lens.key}: physical result ${if (physical != null) "present" else "MISSING, using logical"}" +
+                    " (focal ${(physical ?: result).get(CaptureResult.LENS_FOCAL_LENGTH)} mm)",
+            )
+        }
+        return physical ?: result
     }
 
     /** Rotation the sensor image needs to appear upright for the given device orientation. */
@@ -146,7 +200,7 @@ class CameraController(context: Context) {
 
     @SuppressLint("MissingPermission")
     suspend fun open(): CameraDevice = suspendCancellableCoroutine { cont ->
-        cameraManager.openCamera(cameraId, object : CameraDevice.StateCallback() {
+        cameraManager.openCamera(lens.cameraId, object : CameraDevice.StateCallback() {
             override fun onOpened(camera: CameraDevice) {
                 if (cont.isActive) {
                     device = camera
@@ -204,6 +258,7 @@ class CameraController(context: Context) {
 
     fun setRecording(enabled: Boolean) {
         recording = enabled
+        Log.d(TAG, "Recording ${if (enabled) "start" else "stop"} on ${lens.key}, video ${info.videoSize}, preview ${info.videoPreviewSize}")
         submitPreviewRequest()
     }
 
@@ -237,6 +292,9 @@ class CameraController(context: Context) {
         camera.createCaptureRequest(template).apply {
             addTarget(target)
             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                zoomRatio?.let { set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
+            }
             applyExposure(this)
             applyFocus(this)
             applyWhiteBalance(this)
@@ -318,14 +376,22 @@ class CameraController(context: Context) {
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
             request: CaptureRequest,
-            result: TotalCaptureResult,
+            total: TotalCaptureResult,
         ) {
+            val result = lensResult(total)
             if (result.get(CaptureResult.CONTROL_AWB_MODE) == CaptureResult.CONTROL_AWB_MODE_AUTO) {
                 result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { lastAutoTransform = it }
             }
             lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             lastFocusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            if (zoomRatio != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val active = total.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                if (active != lastActivePhysicalId) {
+                    Log.d(TAG, "Lens ${lens.key} via zoom ${zoomRatio}x: HAL active physical camera $active")
+                    lastActivePhysicalId = active
+                }
+            }
 
             val now = SystemClock.uptimeMillis()
             if (now - lastLivePostMs < LIVE_UPDATE_INTERVAL_MS) return
@@ -338,8 +404,26 @@ class CameraController(context: Context) {
                 kelvin = result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let {
                     capabilities.whiteBalance?.estimateKelvin(it)
                 },
+                activePhysicalId = lastActivePhysicalId,
             )
             mainHandler.post { liveListener?.invoke(live) }
+        }
+
+        override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            failedFrames++
+            if (failedFrames <= 5 || failedFrames % 30 == 0) {
+                Log.w(
+                    TAG,
+                    "Repeating frame ${failure.frameNumber} failed on ${lens.key}: reason ${failure.reason}, " +
+                        "image captured ${failure.wasImageCaptured()}, physical ${failure.physicalCameraId} " +
+                        "(total failed $failedFrames)",
+                )
+            }
+        }
+
+        override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {
+            val which = if (target === recorderSurface) "encoder" else "preview"
+            Log.w(TAG, "Buffer lost for $which on ${lens.key}, frame $frameNumber")
         }
     }
 
@@ -362,7 +446,9 @@ class CameraController(context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val config = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
-                targets.map { OutputConfiguration(it) },
+                targets.map { surface ->
+                    OutputConfiguration(surface).apply { streamPhysicalId?.let(::setPhysicalCameraId) }
+                },
                 cameraExecutor,
                 callback,
             )
@@ -388,7 +474,7 @@ class CameraController(context: Context) {
         val jpegDeferred = CompletableDeferred<ByteArray>()
         val rawDeferred = raw?.let { CompletableDeferred<Unit>() }
         val rawImage = AtomicReference<Image?>(null)
-        val resultDeferred = CompletableDeferred<TotalCaptureResult>()
+        val resultDeferred = CompletableDeferred<CaptureResult>()
 
         jpeg.setOnImageAvailableListener({ r ->
             val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
@@ -438,7 +524,7 @@ class CameraController(context: Context) {
                 request: CaptureRequest,
                 result: TotalCaptureResult,
             ) {
-                resultDeferred.complete(result)
+                resultDeferred.complete(lensResult(result))
             }
 
             override fun onCaptureFailed(
@@ -545,10 +631,11 @@ class CameraController(context: Context) {
                 request: CaptureRequest,
                 result: TotalCaptureResult,
             ) {
+                val actual = lensResult(result)
                 Log.d(
                     TAG,
-                    "Bracket frame: ISO ${result.get(CaptureResult.SENSOR_SENSITIVITY)} " +
-                        "exp ${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns " +
+                    "Bracket frame (${lens.key}): ISO ${actual.get(CaptureResult.SENSOR_SENSITIVITY)} " +
+                        "exp ${actual.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns " +
                         "(requested ISO ${request.get(CaptureRequest.SENSOR_SENSITIVITY)} " +
                         "exp ${request.get(CaptureRequest.SENSOR_EXPOSURE_TIME)} ns)",
                 )

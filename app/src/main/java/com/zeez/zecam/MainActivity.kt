@@ -27,6 +27,7 @@ import com.zeez.zecam.camera.VideoRecorder
 import com.zeez.zecam.databinding.ActivityMainBinding
 import com.zeez.zecam.hdr.ExifCopier
 import com.zeez.zecam.hdr.HdrMerger
+import com.zeez.zecam.hdr.MultiFrameDenoise
 import com.zeez.zecam.ui.ManualControlsPanel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -54,8 +55,15 @@ class MainActivity : AppCompatActivity() {
     private var deviceOrientation = OrientationEventListener.ORIENTATION_UNKNOWN
     private var rawEnabled = true
     private var rawAvailable = false
-    /** null = HDR off. */
-    private var hdrLook: HdrMerger.Look? = null
+    /** Multi-frame processing for photo mode; the toggle cycles through these in order. */
+    private enum class Processing(val label: Int) {
+        NONE(R.string.hdr),
+        HDR_NATURAL(R.string.hdr),
+        HDR_BRIGHT(R.string.hdr_bright),
+        MULTI_FRAME_NR(R.string.mfnr),
+    }
+
+    private var processing = Processing.NONE
 
     private val requiredPermissions: Array<String> =
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
@@ -114,7 +122,9 @@ class MainActivity : AppCompatActivity() {
         binding.shutterButton.setOnClickListener {
             when {
                 mode == Mode.VIDEO -> toggleRecording()
-                hdrLook != null -> takeHdrPhoto(hdrLook!!)
+                processing == Processing.HDR_NATURAL -> takeHdrPhoto(HdrMerger.Look.NATURAL)
+                processing == Processing.HDR_BRIGHT -> takeHdrPhoto(HdrMerger.Look.BRIGHT)
+                processing == Processing.MULTI_FRAME_NR -> takeMultiFrameNrPhoto()
                 else -> takePhoto()
             }
         }
@@ -122,20 +132,15 @@ class MainActivity : AppCompatActivity() {
 
         val prefs = getPreferences(MODE_PRIVATE)
         rawEnabled = prefs.getBoolean(PREF_RAW, true)
-        hdrLook = HdrMerger.Look.entries.getOrNull(prefs.getInt(PREF_HDR_LOOK, -1))
+        processing = Processing.entries.getOrNull(prefs.getInt(PREF_PROCESSING, 0)) ?: Processing.NONE
         binding.rawToggle.setOnClickListener {
             rawEnabled = !rawEnabled
             prefs.edit().putBoolean(PREF_RAW, rawEnabled).apply()
             updateModeUi()
         }
         binding.hdrToggle.setOnClickListener {
-            // Off -> HDR (natural) -> HDR+ (bright) -> Off
-            hdrLook = when (hdrLook) {
-                null -> HdrMerger.Look.NATURAL
-                HdrMerger.Look.NATURAL -> HdrMerger.Look.BRIGHT
-                HdrMerger.Look.BRIGHT -> null
-            }
-            prefs.edit().putInt(PREF_HDR_LOOK, hdrLook?.ordinal ?: -1).apply()
+            processing = Processing.entries[(processing.ordinal + 1) % Processing.entries.size]
+            prefs.edit().putInt(PREF_PROCESSING, processing.ordinal).apply()
             updateModeUi()
         }
 
@@ -185,10 +190,10 @@ class MainActivity : AppCompatActivity() {
         binding.rawToggle.visibility = if (!video && rawAvailable) View.VISIBLE else View.GONE
         binding.rawToggle.isSelected = rawEnabled
         // HDR output is a merged JPEG only, so RAW is greyed out while HDR is on.
-        binding.rawToggle.alpha = if (hdrLook != null) 0.35f else 1f
+        binding.rawToggle.alpha = if (processing != Processing.NONE) 0.35f else 1f
         binding.hdrToggle.visibility = if (video) View.GONE else View.VISIBLE
-        binding.hdrToggle.isSelected = hdrLook != null
-        binding.hdrToggle.setText(if (hdrLook == HdrMerger.Look.BRIGHT) R.string.hdr_bright else R.string.hdr)
+        binding.hdrToggle.isSelected = processing != Processing.NONE
+        binding.hdrToggle.setText(processing.label)
         binding.shutterButton.setBackgroundResource(
             if (video) R.drawable.record_button else R.drawable.shutter_button
         )
@@ -335,6 +340,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun takeMultiFrameNrPhoto() {
+        binding.shutterButton.isEnabled = false
+        binding.modeToggle.isEnabled = false
+        flashViewfinder()
+        showStatus(R.string.mfnr_capturing)
+        captureJob = lifecycleScope.launch {
+            try {
+                // The ISP's own noise reduction and sharpening are off: they smear the fine detail
+                // that averaging keeps, and averaging removes the noise they would have removed.
+                val frames = camera.captureBracket(
+                    deviceOrientation,
+                    evSteps = List(MFNR_FRAMES) { 0f },
+                    maxShutterNs = MFNR_MAX_SHUTTER_NS,
+                    ispProcessingOff = true,
+                    jpegQuality = 100,
+                )
+                val reference = MFNR_FRAMES / 2
+
+                showStatus(R.string.mfnr_processing)
+                val start = SystemClock.elapsedRealtime()
+                val result = MultiFrameDenoise.merge(frames, reference)
+                val description = "Multi-frame noise reduction, ${result.framesUsed}/$MFNR_FRAMES frames"
+                val withExif = withContext(Dispatchers.IO) {
+                    ExifCopier.copy(frames[reference], result.jpeg, cacheDir, description)
+                }
+                saver.saveJpeg(withExif, ImageSaver.newBaseName() + "_MFNR")
+                val seconds = (SystemClock.elapsedRealtime() - start) / 1000f
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.mfnr_saved, result.noiseReductionPercent, result.framesUsed, seconds),
+                    Toast.LENGTH_LONG,
+                ).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "MFNR gagal", e)
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.photo_failed, e.message),
+                    Toast.LENGTH_LONG,
+                ).show()
+            } finally {
+                binding.statusText.visibility = View.GONE
+                binding.shutterButton.isEnabled = cameraStarted
+                binding.modeToggle.isEnabled = true
+            }
+        }
+    }
+
     private fun showStatus(textRes: Int) {
         binding.statusText.setText(textRes)
         binding.statusText.visibility = View.VISIBLE
@@ -405,5 +459,8 @@ class MainActivity : AppCompatActivity() {
     private companion object {
         const val TAG = "zeMaster"
         const val PREF_RAW = "raw_enabled"
-        const val PREF_HDR_LOOK = "hdr_look"    }
+        const val PREF_PROCESSING = "processing"
+        const val MFNR_FRAMES = 6
+        // Keeps each handheld frame sharp; brighter scenes simply use their metered shutter.
+        const val MFNR_MAX_SHUTTER_NS = 33_333_333L    }
 }

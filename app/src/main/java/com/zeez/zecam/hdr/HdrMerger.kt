@@ -1,13 +1,11 @@
 package com.zeez.zecam.hdr
 
-import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
-import org.opencv.android.OpenCVLoader
 import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
@@ -41,12 +39,11 @@ object HdrMerger {
     }
 
     private const val TAG = "zeMaster"
-    private val openCvReady by lazy { OpenCVLoader.initLocal() }
 
     /** [jpegs] must share one size; [referenceIndex] is the frame the others align to. */
     suspend fun merge(jpegs: List<ByteArray>, referenceIndex: Int, look: Look): ByteArray =
         withContext(Dispatchers.Default) {
-            check(openCvReady) { "OpenCV gagal dimuat" }
+            OpenCv.ensureLoaded()
             val clock = StageClock()
             val frames = coroutineScope {
                 jpegs.map { async { Imgcodecs.imdecode(MatOfByte(*it), Imgcodecs.IMREAD_COLOR) } }.awaitAll()
@@ -125,17 +122,4 @@ object HdrMerger {
     }
 
     private fun gray(bgr: Mat) = Mat().also { Imgproc.cvtColor(bgr, it, Imgproc.COLOR_BGR2GRAY) }
-
-    private class StageClock {
-        private var last = SystemClock.elapsedRealtime()
-        private val stages = StringBuilder()
-
-        fun mark(name: String) {
-            val now = SystemClock.elapsedRealtime()
-            stages.append(name).append(' ').append(now - last).append("ms ")
-            last = now
-        }
-
-        override fun toString() = stages.toString().trim()
-    }
 }

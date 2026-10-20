@@ -16,6 +16,10 @@
     <string name="record_time">● REC %1$02d:%2$02d</string>
     <string name="hdr">HDR</string>
     <string name="hdr_bright">HDR+</string>
+    <string name="mfnr">MFNR</string>
+    <string name="mfnr_capturing">Tahan diam… mengambil 6 frame</string>
+    <string name="mfnr_processing">Mengurangi noise…</string>
+    <string name="mfnr_saved">MFNR tersimpan: noise %1$d%% lebih rendah, %2$d frame (%3$.1f dtk)</string>
     <string name="hdr_capturing">Mengambil frame bracket…</string>
     <string name="hdr_processing">Memproses HDR…</string>
     <string name="hdr_saved">HDR tersimpan (%1$.1f dtk)</string>

@@ -476,8 +476,18 @@ class CameraController(context: Context) {
      * Fires one burst of JPEGs, each [evSteps] stops away from the current exposure, with focus
      * and white balance held fixed so the frames only differ in brightness. Returns the JPEG
      * bytes in [evSteps] order.
+     *
+     * [maxShutterNs] caps every frame's shutter (ISO makes up the difference). [ispProcessingOff]
+     * turns off the ISP's noise reduction and sharpening, for pipelines that merge frames
+     * themselves and need the fine detail those stages smear.
      */
-    suspend fun captureBracket(deviceOrientation: Int, evSteps: List<Float>): List<ByteArray> {
+    suspend fun captureBracket(
+        deviceOrientation: Int,
+        evSteps: List<Float>,
+        maxShutterNs: Long? = null,
+        ispProcessingOff: Boolean = false,
+        jpegQuality: Int = 95,
+    ): List<ByteArray> {
         val captureSession = session ?: error("Sesi kamera belum siap")
         val jpeg = jpegReader ?: error("JPEG reader belum siap")
         check(capabilities.manualExposure) { "Kamera tidak mendukung exposure manual" }
@@ -489,7 +499,7 @@ class CameraController(context: Context) {
         drain(jpeg)
 
         val requests = evSteps.map { ev ->
-            val (iso, ns) = bracketExposure(baseIso, baseNs, ev)
+            val (iso, ns) = bracketExposure(baseIso, baseNs, ev, maxShutterNs)
             buildRequest(captureSession.device, CameraDevice.TEMPLATE_STILL_CAPTURE, jpeg.surface).apply {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                 set(CaptureRequest.SENSOR_SENSITIVITY, iso)
@@ -500,8 +510,16 @@ class CameraController(context: Context) {
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
                 }
                 if (s.wbAuto) set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                if (ispProcessingOff) {
+                    if (CaptureRequest.NOISE_REDUCTION_MODE_OFF in capabilities.noiseReductionModes) {
+                        set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+                    }
+                    if (CaptureRequest.EDGE_MODE_OFF in capabilities.edgeModes) {
+                        set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                    }
+                }
                 set(CaptureRequest.JPEG_ORIENTATION, orientation)
-                set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                set(CaptureRequest.JPEG_QUALITY, jpegQuality.toByte())
             }.build()
         }
 
@@ -556,13 +574,13 @@ class CameraController(context: Context) {
     /**
      * ISO/shutter pair for [ev] stops from the base exposure. Brighter frames are capped at
      * MAX_BRACKET_NS (or the base shutter, if longer) and make up the rest with ISO, so a
-     * handheld bracket doesn't smear.
+     * handheld bracket doesn't smear. [capNs], when given, overrides that cap for every frame.
      */
-    private fun bracketExposure(baseIso: Int, baseNs: Long, ev: Float): Pair<Int, Long> {
+    private fun bracketExposure(baseIso: Int, baseNs: Long, ev: Float, capNs: Long?): Pair<Int, Long> {
         val isoRange = capabilities.isoRange!!
         val nsRange = capabilities.exposureRangeNs!!
         val target = baseIso.toDouble() * baseNs * 2.0.pow(ev.toDouble())
-        val maxNs = maxOf(baseNs, MAX_BRACKET_NS).coerceAtMost(nsRange.upper)
+        val maxNs = (capNs ?: maxOf(baseNs, MAX_BRACKET_NS)).coerceIn(nsRange.lower, nsRange.upper)
         var iso = baseIso.coerceIn(isoRange.lower, isoRange.upper)
         var ns = (target / iso).toLong()
         if (ns > maxNs || ns < nsRange.lower) {

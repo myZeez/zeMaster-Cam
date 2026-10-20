@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">zeMaster</string>
+    <string name="shutter">Ambil foto</string>
+    <string name="permission_denied">Izin kamera dibutuhkan untuk memakai zeMaster</string>
+    <string name="photo_saved">Foto tersimpan di Pictures/zeMaster</string>
+    <string name="photo_failed">Gagal mengambil foto: %1$s</string>
+    <string name="camera_error">Kamera error: %1$s</string>
+    <string name="auto">AUTO</string>
+    <string name="raw">RAW</string>
+    <string name="photo_saved_raw">JPEG + DNG tersimpan di Pictures/zeMaster</string>
+    <string name="mode_photo">FOTO</string>
+    <string name="mode_video">VIDEO</string>
+    <string name="video_saved">Video tersimpan di Movies/zeMaster</string>
+    <string name="video_empty">Rekaman terlalu pendek, tidak disimpan</string>
+    <string name="video_failed">Gagal merekam video: %1$s</string>
+    <string name="record_time">● REC %1$02d:%2$02d</string>
+</resources>

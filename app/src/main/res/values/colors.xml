@@ -1,0 +1,5 @@
+<resources>
+    <color name="accent">#FFC107</color>
+    <color name="value_auto">#B3FFFFFF</color>
+    <color name="record_red">#F44336</color>
+</resources>

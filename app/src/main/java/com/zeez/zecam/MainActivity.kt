@@ -25,12 +25,16 @@ import com.zeez.zecam.camera.CameraController.Mode
 import com.zeez.zecam.camera.ImageSaver
 import com.zeez.zecam.camera.VideoRecorder
 import com.zeez.zecam.databinding.ActivityMainBinding
+import com.zeez.zecam.hdr.ExifCopier
+import com.zeez.zecam.hdr.HdrMerger
 import com.zeez.zecam.ui.ManualControlsPanel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
@@ -50,6 +54,8 @@ class MainActivity : AppCompatActivity() {
     private var deviceOrientation = OrientationEventListener.ORIENTATION_UNKNOWN
     private var rawEnabled = true
     private var rawAvailable = false
+    /** null = HDR off. */
+    private var hdrLook: HdrMerger.Look? = null
 
     private val requiredPermissions: Array<String> =
         if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
@@ -106,15 +112,31 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.shutterButton.setOnClickListener {
-            if (mode == Mode.PHOTO) takePhoto() else toggleRecording()
+            when {
+                mode == Mode.VIDEO -> toggleRecording()
+                hdrLook != null -> takeHdrPhoto(hdrLook!!)
+                else -> takePhoto()
+            }
         }
         binding.modeToggle.setOnClickListener { switchMode() }
 
-        rawEnabled = getPreferences(MODE_PRIVATE).getBoolean(PREF_RAW, true)
+        val prefs = getPreferences(MODE_PRIVATE)
+        rawEnabled = prefs.getBoolean(PREF_RAW, true)
+        hdrLook = HdrMerger.Look.entries.getOrNull(prefs.getInt(PREF_HDR_LOOK, -1))
         binding.rawToggle.setOnClickListener {
             rawEnabled = !rawEnabled
-            binding.rawToggle.isSelected = rawEnabled
-            getPreferences(MODE_PRIVATE).edit().putBoolean(PREF_RAW, rawEnabled).apply()
+            prefs.edit().putBoolean(PREF_RAW, rawEnabled).apply()
+            updateModeUi()
+        }
+        binding.hdrToggle.setOnClickListener {
+            // Off -> HDR (natural) -> HDR+ (bright) -> Off
+            hdrLook = when (hdrLook) {
+                null -> HdrMerger.Look.NATURAL
+                HdrMerger.Look.NATURAL -> HdrMerger.Look.BRIGHT
+                HdrMerger.Look.BRIGHT -> null
+            }
+            prefs.edit().putInt(PREF_HDR_LOOK, hdrLook?.ordinal ?: -1).apply()
+            updateModeUi()
         }
 
         updateModeUi()
@@ -162,6 +184,11 @@ class MainActivity : AppCompatActivity() {
         binding.modeToggle.isSelected = video
         binding.rawToggle.visibility = if (!video && rawAvailable) View.VISIBLE else View.GONE
         binding.rawToggle.isSelected = rawEnabled
+        // HDR output is a merged JPEG only, so RAW is greyed out while HDR is on.
+        binding.rawToggle.alpha = if (hdrLook != null) 0.35f else 1f
+        binding.hdrToggle.visibility = if (video) View.GONE else View.VISIBLE
+        binding.hdrToggle.isSelected = hdrLook != null
+        binding.hdrToggle.setText(if (hdrLook == HdrMerger.Look.BRIGHT) R.string.hdr_bright else R.string.hdr)
         binding.shutterButton.setBackgroundResource(
             if (video) R.drawable.record_button else R.drawable.shutter_button
         )
@@ -269,6 +296,50 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun takeHdrPhoto(look: HdrMerger.Look) {
+        binding.shutterButton.isEnabled = false
+        binding.modeToggle.isEnabled = false
+        flashViewfinder()
+        showStatus(R.string.hdr_capturing)
+        captureJob = lifecycleScope.launch {
+            try {
+                val frames = camera.captureBracket(deviceOrientation, look.evSteps)
+                val baseName = ImageSaver.newBaseName()
+                val reference = look.evSteps.indexOf(0f)
+                saver.saveJpeg(frames[reference], baseName)
+
+                showStatus(R.string.hdr_processing)
+                val start = SystemClock.elapsedRealtime()
+                val merged = HdrMerger.merge(frames, reference, look)
+                val description = "HDR ${look.name.lowercase()}, EV " + look.evSteps.joinToString("/") { "%+.0f".format(it) }
+                val withExif = withContext(Dispatchers.IO) {
+                    ExifCopier.copy(frames[reference], merged, cacheDir, description)
+                }
+                saver.saveJpeg(withExif, baseName + "_HDR")
+                val seconds = (SystemClock.elapsedRealtime() - start) / 1000f
+                Toast.makeText(this@MainActivity, getString(R.string.hdr_saved, seconds), Toast.LENGTH_SHORT).show()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "HDR gagal", e)
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.photo_failed, e.message),
+                    Toast.LENGTH_LONG,
+                ).show()
+            } finally {
+                binding.statusText.visibility = View.GONE
+                binding.shutterButton.isEnabled = cameraStarted
+                binding.modeToggle.isEnabled = true
+            }
+        }
+    }
+
+    private fun showStatus(textRes: Int) {
+        binding.statusText.setText(textRes)
+        binding.statusText.visibility = View.VISIBLE
+    }
+
     private fun toggleRecording() {
         val recorder = videoRecorder ?: return
         if (recorder.isRecording) {
@@ -334,5 +405,5 @@ class MainActivity : AppCompatActivity() {
     private companion object {
         const val TAG = "zeMaster"
         const val PREF_RAW = "raw_enabled"
-    }
+        const val PREF_HDR_LOOK = "hdr_look"    }
 }

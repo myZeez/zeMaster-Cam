@@ -34,6 +34,8 @@ import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 class CameraController(context: Context) {
 
@@ -89,6 +91,14 @@ class CameraController(context: Context) {
     @Volatile
     private var lastAutoTransform: ColorSpaceTransform? = null
     private var lastLivePostMs = 0L
+
+    // Latest metered values from the preview, used as EV0 for exposure brackets.
+    @Volatile
+    private var lastIso: Int? = null
+    @Volatile
+    private var lastExposureNs: Long? = null
+    @Volatile
+    private var lastFocusDiopters: Float? = null
 
     var liveListener: ((LiveValues) -> Unit)? = null
 
@@ -164,7 +174,7 @@ class CameraController(context: Context) {
     suspend fun startPhotoSession(surface: Surface) {
         val camera = device ?: error("Kamera belum dibuka")
         val reader = ImageReader.newInstance(
-            info.jpegSize.width, info.jpegSize.height, ImageFormat.JPEG, 2
+            info.jpegSize.width, info.jpegSize.height, ImageFormat.JPEG, 4
         )
         jpegReader = reader
         val raw = info.rawSize?.let {
@@ -313,6 +323,9 @@ class CameraController(context: Context) {
             if (result.get(CaptureResult.CONTROL_AWB_MODE) == CaptureResult.CONTROL_AWB_MODE_AUTO) {
                 result.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)?.let { lastAutoTransform = it }
             }
+            lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+            lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+            lastFocusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
 
             val now = SystemClock.uptimeMillis()
             if (now - lastLivePostMs < LIVE_UPDATE_INTERVAL_MS) return
@@ -459,6 +472,106 @@ class CameraController(context: Context) {
         }
     }
 
+    /**
+     * Fires one burst of JPEGs, each [evSteps] stops away from the current exposure, with focus
+     * and white balance held fixed so the frames only differ in brightness. Returns the JPEG
+     * bytes in [evSteps] order.
+     */
+    suspend fun captureBracket(deviceOrientation: Int, evSteps: List<Float>): List<ByteArray> {
+        val captureSession = session ?: error("Sesi kamera belum siap")
+        val jpeg = jpegReader ?: error("JPEG reader belum siap")
+        check(capabilities.manualExposure) { "Kamera tidak mendukung exposure manual" }
+        val s = settings
+        val baseIso = if (s.exposureAuto) lastIso ?: error("Exposure belum terukur") else s.iso
+        val baseNs = if (s.exposureAuto) lastExposureNs ?: error("Exposure belum terukur") else s.exposureNs
+        val focus = if (s.focusAuto) lastFocusDiopters else null
+        val orientation = jpegOrientation(deviceOrientation)
+        drain(jpeg)
+
+        val requests = evSteps.map { ev ->
+            val (iso, ns) = bracketExposure(baseIso, baseNs, ev)
+            buildRequest(captureSession.device, CameraDevice.TEMPLATE_STILL_CAPTURE, jpeg.surface).apply {
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(ns, VIDEO_FRAME_NS))
+                if (focus != null && capabilities.manualFocus) {
+                    set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                    set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+                }
+                if (s.wbAuto) set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                set(CaptureRequest.JPEG_ORIENTATION, orientation)
+                set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            }.build()
+        }
+
+        val frames = ArrayList<ByteArray>(evSteps.size)
+        val done = CompletableDeferred<List<ByteArray>>()
+        jpeg.setOnImageAvailableListener({ r ->
+            val image = r.acquireNextImage() ?: return@setOnImageAvailableListener
+            try {
+                val buffer = image.planes[0].buffer
+                frames += ByteArray(buffer.remaining()).also { buffer.get(it) }
+            } finally {
+                image.close()
+            }
+            if (frames.size == evSteps.size) {
+                r.setOnImageAvailableListener(null, null)
+                done.complete(frames)
+            }
+        }, cameraHandler)
+
+        captureSession.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult,
+            ) {
+                Log.d(
+                    TAG,
+                    "Bracket frame: ISO ${result.get(CaptureResult.SENSOR_SENSITIVITY)} " +
+                        "exp ${result.get(CaptureResult.SENSOR_EXPOSURE_TIME)} ns " +
+                        "(requested ISO ${request.get(CaptureRequest.SENSOR_SENSITIVITY)} " +
+                        "exp ${request.get(CaptureRequest.SENSOR_EXPOSURE_TIME)} ns)",
+                )
+            }
+
+            override fun onCaptureFailed(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                failure: CaptureFailure,
+            ) {
+                done.completeExceptionally(IllegalStateException("Bracket gagal (reason ${failure.reason})"))
+            }
+        }, cameraHandler)
+
+        try {
+            return done.await()
+        } catch (e: Throwable) {
+            jpeg.setOnImageAvailableListener(null, null)
+            throw e
+        }
+    }
+
+    /**
+     * ISO/shutter pair for [ev] stops from the base exposure. Brighter frames are capped at
+     * MAX_BRACKET_NS (or the base shutter, if longer) and make up the rest with ISO, so a
+     * handheld bracket doesn't smear.
+     */
+    private fun bracketExposure(baseIso: Int, baseNs: Long, ev: Float): Pair<Int, Long> {
+        val isoRange = capabilities.isoRange!!
+        val nsRange = capabilities.exposureRangeNs!!
+        val target = baseIso.toDouble() * baseNs * 2.0.pow(ev.toDouble())
+        val maxNs = maxOf(baseNs, MAX_BRACKET_NS).coerceAtMost(nsRange.upper)
+        var iso = baseIso.coerceIn(isoRange.lower, isoRange.upper)
+        var ns = (target / iso).toLong()
+        if (ns > maxNs || ns < nsRange.lower) {
+            ns = ns.coerceIn(nsRange.lower, maxNs)
+            iso = (target / ns).roundToInt().coerceIn(isoRange.lower, isoRange.upper)
+        }
+        return iso to ns
+    }
+
     private fun drain(reader: ImageReader) {
         while (true) {
             reader.acquireNextImage()?.close() ?: break
@@ -509,6 +622,7 @@ class CameraController(context: Context) {
         const val VIDEO_FRAME_NS = 1_000_000_000L / VIDEO_FPS
         private const val TAG = "zeMaster"
         private const val LIVE_UPDATE_INTERVAL_MS = 150L
+        private const val MAX_BRACKET_NS = 125_000_000L
         private val IDENTITY_TRANSFORM = ColorSpaceTransform(
             intArrayOf(1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1)
         )

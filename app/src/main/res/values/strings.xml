@@ -14,4 +14,9 @@
     <string name="video_empty">Rekaman terlalu pendek, tidak disimpan</string>
     <string name="video_failed">Gagal merekam video: %1$s</string>
     <string name="record_time">● REC %1$02d:%2$02d</string>
+    <string name="hdr">HDR</string>
+    <string name="hdr_bright">HDR+</string>
+    <string name="hdr_capturing">Mengambil frame bracket…</string>
+    <string name="hdr_processing">Memproses HDR…</string>
+    <string name="hdr_saved">HDR tersimpan (%1$.1f dtk)</string>
 </resources>

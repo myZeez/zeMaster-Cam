@@ -23,6 +23,7 @@ import org.opencv.core.TermCriteria
 import org.opencv.imgcodecs.Imgcodecs
 import org.opencv.imgproc.Imgproc
 import org.opencv.video.Video
+import java.util.concurrent.atomic.AtomicLongArray
 import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -32,9 +33,11 @@ import kotlin.math.roundToInt
  * reference frame and averaged, which cuts random sensor noise without the detail loss of
  * single-frame noise reduction.
  *
- * Alignment: global phase correlation for a rough shift, ECC for the exact shift of a 5x5 grid
- * of patches, then a RANSAC homography over those patches (handles the perspective change of
- * tilted surfaces under hand motion, and ignores flat or moving patches).
+ * Alignment: phase correlation over the whole (downscaled) frame for a rough shift, ECC for the
+ * exact shift of a 7x7 grid of patches, then a RANSAC homography over those patches (handles the
+ * perspective change of tilted surfaces under hand motion, and ignores flat or moving patches).
+ * When a large moving subject leaves too few agreeing patches for a homography, a similarity
+ * (rotation, scale, shift) needs fewer, so the frame still contributes.
  *
  * Merge: each aligned pixel is weighted by how closely it matches the reference, relative to
  * the measured noise level, so frame-to-frame noise is averaged away while moving objects
@@ -50,17 +53,19 @@ object MultiFrameDenoise {
     private const val TAG = "zeMaster"
     private const val TILE = 1024
     private const val TILE_MARGIN = 16
-    private const val PHASE_CROP = 2048
+    private const val PHASE_SCALE = 0.5
     private const val NOISE_CROP = 1024
-    private const val PATCH = 256
-    private const val GRID = 5
-    private const val MIN_INLIERS = 8
+    private const val PATCH = 192
+    private const val GRID = 7
+    private const val MIN_HOMOGRAPHY_INLIERS = 8
+    private const val MIN_SIMILARITY_INLIERS = 4
     private const val RANSAC_THRESHOLD_PX = 1.0
     private const val MATCH_BLUR_SIGMA = 1.5
 
     // Measured on a real static burst from this phone: 2-3x the single-frame noise keeps most of
     // the averaging (mean weight ~0.75) while differences from motion are far above it.
     private const val MATCH_THRESHOLD_SIGMAS = 2.5
+    private const val REJECTED_WEIGHT = 0.1
     private const val SHARPEN_SIGMA = 1.0
     private const val SHARPEN_AMOUNT = 0.3
 
@@ -89,6 +94,7 @@ object MultiFrameDenoise {
 
         val others = frames.indices.filter { homographies[it] != null }
         val threshold = maxOf(noiseBefore * MATCH_THRESHOLD_SIGMAS, 1.0 / 255)
+        val rejected = AtomicLongArray(frames.size)
         val w = frames[0].cols()
         val h = frames[0].rows()
         val out = Mat(h, w, CvType.CV_8UC3)
@@ -98,7 +104,7 @@ object MultiFrameDenoise {
                 val tiles = (0 until h step TILE).flatMap { y -> (0 until w step TILE).map { x -> x to y } }
                 tiles.map { (x, y) ->
                     async {
-                        mergeTile(frames, referenceIndex, others, homographies, threshold, out,
+                        mergeTile(frames, referenceIndex, others, homographies, threshold, rejected, out,
                             x, y, min(TILE, w - x), min(TILE, h - y))
                     }
                 }.awaitAll()
@@ -111,8 +117,10 @@ object MultiFrameDenoise {
             clock.mark("encode")
             Log.d(
                 TAG,
-                "MFNR ${others.size + 1}/${frames.size} frames, noise %.2f -> %.2f levels: %s".format(
-                    noiseBefore * 255, noiseAfter * 255, clock,
+                "MFNR ${others.size + 1}/${frames.size} frames, noise %.2f -> %.2f levels, rejected %s: %s".format(
+                    noiseBefore * 255, noiseAfter * 255,
+                    others.joinToString(" ") { "f$it %.1f%%".format(100.0 * rejected[it] / (w.toLong() * h)) },
+                    clock,
                 ),
             )
             Result(encoded.toArray(), others.size + 1, noiseBefore, noiseAfter)
@@ -157,30 +165,53 @@ object MultiFrameDenoise {
                 }
             }
         }
-        if (src.size < MIN_INLIERS) {
-            Log.d(TAG, "MFNR frame $index skipped: only ${src.size} usable patches")
-            return null
+        val from = MatOfPoint2f(*src.toTypedArray())
+        val to = MatOfPoint2f(*dst.toTypedArray())
+        try {
+            if (src.size >= MIN_HOMOGRAPHY_INLIERS) {
+                val mask = Mat()
+                val homography = Calib3d.findHomography(from, to, Calib3d.RANSAC, RANSAC_THRESHOLD_PX, mask)
+                val inliers = if (mask.empty()) 0 else Core.countNonZero(mask)
+                mask.release()
+                if (!homography.empty() && inliers >= MIN_HOMOGRAPHY_INLIERS) {
+                    logFit(index, "homography", homography, inliers, src.size)
+                    return homography
+                }
+                homography.release()
+            }
+            if (src.size >= MIN_SIMILARITY_INLIERS) {
+                val mask = Mat()
+                val similarity = Calib3d.estimateAffinePartial2D(from, to, mask, Calib3d.RANSAC, RANSAC_THRESHOLD_PX)
+                val inliers = if (mask.empty()) 0 else Core.countNonZero(mask)
+                mask.release()
+                if (!similarity.empty() && inliers >= MIN_SIMILARITY_INLIERS) {
+                    val full = toHomography(similarity)
+                    similarity.release()
+                    logFit(index, "similarity", full, inliers, src.size)
+                    return full
+                }
+                similarity.release()
+            }
+        } finally {
+            from.release()
+            to.release()
         }
+        Log.d(TAG, "MFNR frame $index skipped: no motion model fits ${src.size} usable patches")
+        return null
+    }
 
-        val mask = Mat()
-        val homography = Calib3d.findHomography(
-            MatOfPoint2f(*src.toTypedArray()), MatOfPoint2f(*dst.toTypedArray()),
-            Calib3d.RANSAC, RANSAC_THRESHOLD_PX, mask,
-        )
-        val inliers = if (mask.empty()) 0 else Core.countNonZero(mask)
-        mask.release()
-        if (homography.empty() || inliers < MIN_INLIERS) {
-            Log.d(TAG, "MFNR frame $index skipped: $inliers/${src.size} inliers")
-            homography.release()
-            return null
-        }
+    /** 2x3 affine -> equivalent 3x3 homography. */
+    private fun toHomography(affine: Mat): Mat = Mat.eye(3, 3, CvType.CV_64F).also { h ->
+        for (r in 0 until 2) for (c in 0 until 3) h.put(r, c, affine.get(r, c)[0])
+    }
+
+    private fun logFit(index: Int, model: String, h: Mat, inliers: Int, total: Int) {
         Log.d(
             TAG,
-            "MFNR frame $index: shift (%.2f, %.2f) px, %d/%d inliers".format(
-                homography.get(0, 2)[0], homography.get(1, 2)[0], inliers, src.size,
+            "MFNR frame $index: $model, shift (%.2f, %.2f) px, %d/%d inliers".format(
+                h.get(0, 2)[0], h.get(1, 2)[0], inliers, total,
             ),
         )
-        return homography
     }
 
     private fun mergeTile(
@@ -189,6 +220,7 @@ object MultiFrameDenoise {
         others: List<Int>,
         homographies: List<Mat?>,
         threshold: Double,
+        rejected: AtomicLongArray,
         out: Mat,
         x: Int,
         y: Int,
@@ -239,6 +271,7 @@ object MultiFrameDenoise {
                 Core.multiply(weight, Scalar(1.0 / threshold), weight)
                 Core.multiply(weight, weight, weight, -1.0)
                 Core.exp(weight, weight)
+                rejected.addAndGet(k, countRejected(weight, x - ex0, y - ey0, w, h))
 
                 Core.add(weightSum, weight, weightSum)
                 Core.merge(listOf(weight, weight, weight), weight3)
@@ -259,6 +292,17 @@ object MultiFrameDenoise {
             listOf(acc, refLuma, weightSum, aligned8, aligned, luma, weight, weight3, tileToRef, toFrame, blur, tile8)
                 .forEach(Mat::release)
         }
+    }
+
+    /** Pixels in the tile's own area (not its margin) that this frame effectively didn't contribute to. */
+    private fun countRejected(weight: Mat, x: Int, y: Int, w: Int, h: Int): Long {
+        val inner = weight.submat(Rect(x, y, w, h))
+        val low = Mat()
+        Imgproc.threshold(inner, low, REJECTED_WEIGHT, 1.0, Imgproc.THRESH_BINARY_INV)
+        val count = Core.countNonZero(low).toLong()
+        inner.release()
+        low.release()
+        return count
     }
 
     /** Smoothed luma used only to decide how well two frames agree. */
@@ -284,20 +328,29 @@ object MultiFrameDenoise {
         return 1.4826 * values[values.size / 2]
     }
 
+    /**
+     * Rough global shift from the whole frame (downscaled), so a large subject moving through
+     * the centre doesn't outweigh the static background.
+     */
     private fun phaseShift(ref: Mat, frame: Mat): Point {
-        val size = min(PHASE_CROP, min(ref.cols(), ref.rows()))
-        val rect = Rect((ref.cols() - size) / 2, (ref.rows() - size) / 2, size, size)
-        val a = toFloat(ref.submat(rect))
-        val b = toFloat(frame.submat(rect))
+        val a = downscaledFloat(ref)
+        val b = downscaledFloat(frame)
         val window = Mat()
-        Imgproc.createHanningWindow(window, Size(size.toDouble(), size.toDouble()), CvType.CV_32F)
+        Imgproc.createHanningWindow(window, a.size(), CvType.CV_32F)
         try {
-            return Imgproc.phaseCorrelate(a, b, window)
+            val shift = Imgproc.phaseCorrelate(a, b, window)
+            return Point(shift.x / PHASE_SCALE, shift.y / PHASE_SCALE)
         } finally {
             a.release()
             b.release()
             window.release()
         }
+    }
+
+    private fun downscaledFloat(gray8: Mat): Mat {
+        val small = Mat()
+        Imgproc.resize(gray8, small, Size(), PHASE_SCALE, PHASE_SCALE, Imgproc.INTER_AREA)
+        return toFloat(small).also { small.release() }
     }
 
     private fun hasTexture(patch: Mat): Boolean {

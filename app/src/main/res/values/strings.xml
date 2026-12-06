@@ -1,10 +1,14 @@
 <resources>
     <string name="app_name">zeMaster</string>
     <string name="shutter">Ambil foto</string>
+    <string name="gallery">Buka galeri</string>
+    <string name="gallery_empty">Belum ada foto atau video tersimpan</string>
+    <string name="switch_camera">Ganti kamera depan/belakang</string>
     <string name="permission_denied">Izin kamera dibutuhkan untuk memakai zeMaster</string>
     <string name="photo_saved">Foto tersimpan di Pictures/zeMaster</string>
     <string name="photo_failed">Gagal mengambil foto: %1$s</string>
     <string name="camera_error">Kamera error: %1$s</string>
+    <string name="camera_recovering">Kamera bermasalah (%1$s), membuka ulang…</string>
     <string name="auto">AUTO</string>
     <string name="raw">RAW</string>
     <string name="photo_saved_raw">JPEG + DNG tersimpan di Pictures/zeMaster</string>
@@ -16,6 +20,19 @@
     <string name="record_time">● REC %1$02d:%2$02d</string>
     <string name="hdr">HDR</string>
     <string name="hdr_bright">HDR+</string>
+    <string name="pair_uw_main">0.6–1×</string>
+    <string name="pair_main_tele">1–5×</string>
+    <string name="video_60_hdr">HDR 60p</string>
+    <string name="video_60_sdr">1× 60p</string>
+    <string name="eis">EIS</string>
+    <string name="hlock">HLOCK</string>
+    <string name="hlock_on_toast">Horizon Lock 360° aktif (khusus 1×)</string>
+    <string name="grid_off">GRID</string>
+    <string name="grid_3x3">3×3</string>
+    <string name="grid_4x4">4×4</string>
+    <string name="grid_golden">PHI</string>
+    <string name="raw_zoom_off">RAW aktif: zoom mati, lensa dipilih langsung</string>
+    <string name="fps_not_supported">%1$s maks %2$d fps</string>
     <string name="mfnr">MFNR</string>
     <string name="mfnr_capturing">Tahan diam… mengambil 6 frame</string>
     <string name="mfnr_processing">Mengurangi noise…</string>

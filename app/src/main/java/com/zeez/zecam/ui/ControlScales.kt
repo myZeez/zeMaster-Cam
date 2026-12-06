@@ -2,6 +2,7 @@ package com.zeez.zecam.ui
 
 import android.hardware.camera2.CameraMetadata
 import android.util.Range
+import com.zeez.zecam.camera.ManualSettings
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ln
@@ -52,7 +53,13 @@ object ControlScales {
     }
 
     /** NOISE_REDUCTION_MODE_* and EDGE_MODE_* share the values OFF=0, FAST=1, HIGH_QUALITY=2. */
+    fun formatEv(ev: Float): String = when {
+        abs(ev) < 0.05f -> "0"
+        else -> String.format(Locale.US, "%+.1f", ev)
+    }
+
     fun formatProcessingMode(mode: Int): String = when (mode) {
+        ManualSettings.NR_AUTO -> "Auto"
         CameraMetadata.NOISE_REDUCTION_MODE_OFF -> "Off"
         CameraMetadata.NOISE_REDUCTION_MODE_FAST -> "Fast"
         CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY -> "HQ"

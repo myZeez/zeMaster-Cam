@@ -29,7 +29,10 @@ import android.util.Size
 import android.view.OrientationEventListener
 import android.view.Surface
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
@@ -44,10 +47,23 @@ class CameraController(context: Context) {
         val hardwareLevel: String,
         val jpegSize: Size,
         val previewSize: Size,
+        /** Only in lens mode (RAW on); zoom mode has no RAW stream. */
         val rawSize: Size?,
+        /** Whether this camera can shoot RAW at all (in lens mode). */
+        val rawSupported: Boolean,
         val videoSize: Size,
         val videoPreviewSize: Size,
+        /** Frame rate video will actually run at (60 only where the sensor supports it). */
+        val videoFps: Int,
+        /** Continuous zoom range in zoom mode; null in lens mode. */
+        val zoomRange: Range<Float>?,
+        val stabilization: Stabilization,
+        /** Video runs on the vendor video camera (60 fps on every back lens). */
+        val vendorVideo: Boolean,
     )
+
+    /** What [select] could switch on for the camera in use. */
+    data class Stabilization(val optical: Boolean, val electronic: Boolean)
 
     enum class Mode { PHOTO, VIDEO }
 
@@ -76,17 +92,83 @@ class CameraController(context: Context) {
     private val cameraExecutor = Executor { cameraHandler.post(it) }
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // Cleared from the camera thread when the device is lost, read on the main thread.
+    @Volatile
     private var device: CameraDevice? = null
+    @Volatile
     private var session: CameraCaptureSession? = null
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var recorderSurface: Surface? = null
+    // Further outputs every request targets (the second lens of a dual session).
+    private var extraTargets: List<Surface> = emptyList()
+    // Two physical lenses streaming for the GPU: the HAL is kept at 1x, the zoom is drawn.
+    private var dualSession = false
     private var recording = false
     private var lensShadingMapSupported = false
     private var videoFpsRange: Range<Int>? = null
+    private var videoFrameNs = 1_000_000_000L / 30
+    private var oisSupported = false
+    // Standard EIS mode for public-camera video, null = off. Never used on the vendor camera:
+    // any CONTROL_VIDEO_STABILIZATION_MODE there makes Xiaomi's HAL reconfigure as 0x9200 and abort.
+    private var eisMode: Int? = null
+
+    /** Video stabilisation (EIS) on/off; takes effect at the next [select]. */
+    var videoStabilizationEnabled = true
+
+    /** Hardware Video HDR (VHDR) + NPU Video AINR on/off; takes effect at the next [select]. */
+    var videoHdrEnabled = false
+
+    /** Set true if the HAL refuses hardware VHDR/AINR vendor session keys so we fall back to GPU HDR. */
+    var hwVideoHdrRefused = false
+
+    /** Whether the current video session requested hardware VHDR / NPU AINR vendor keys. */
+    var hwVhdrRequested = false
+        private set
+    var hwAinrRequested = false
+        private set
+
+    /** Optional live telemetry sink updated on every preview frame (zero allocation). */
+    var telemetry: VideoTelemetry? = null
+
+    /**
+     * Per preview frame (camera thread): primary human face detected by MediaTek hardware FD
+     * in normalized sensor active-array coordinates (0..1), or detected=false if none.
+     */
+    var faceListener: ((detected: Boolean, cx: Float, cy: Float, rx: Float, ry: Float) -> Unit)? = null
+
+    private var vhdrResultKey: CaptureResult.Key<IntArray>? = null
+    private var lastLoggedVhdrResult: Int = -1
+    private var faceDetectMode: Int = CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+    private var activeArrayWidth = 1f
+    private var activeArrayHeight = 1f
+
+    // Camera actually opened: the lens's own, or the vendor video camera (see VENDOR_VIDEO_CAMERA_ID).
+    // Note: in dim light the HAL shows a main-lens crop instead of the tele there (f/3.0 can't keep
+    // up at 1/60 s). Xiaomi's teleFallback keys force the tele but then crop it by the zoom ratio
+    // again (5x reads as ~25x), so they are deliberately not used.
+    private var openCameraId = "0"
+    private var vendorSession = false
+    // Vendor session keys (EIS) of the vendor camera; see applySessionKeys.
+    private var vendorKeys: List<VendorKey> = emptyList()
+
+    private class VendorKey(val name: String, val apply: (CaptureRequest.Builder) -> Unit)
+
+    private val vendorVideoAvailable: Boolean by lazy {
+        runCatching {
+            val c = cameraManager.getCameraCharacteristics(VENDOR_VIDEO_CAMERA_ID)
+            c.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_BACK &&
+                c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+                    .any { it.lower == HIGH_VIDEO_FPS && it.upper == HIGH_VIDEO_FPS }
+        }.getOrDefault(false)
+    }
 
     private var settings = ManualSettings()
+    // Extra negative EV steps applied automatically in video HDR mode (ETTR highlight protection)
+    // when exposure is in Auto; the GPU local tone mapper restores shadows by the matching amount.
+    @Volatile
+    private var hdrAutoEvSteps = 0
     var mode = Mode.PHOTO
         private set
 
@@ -94,9 +176,10 @@ class CameraController(context: Context) {
     @Volatile
     private var lastAutoTransform: ColorSpaceTransform? = null
     private var lastLivePostMs = 0L
-    // Physical camera the outputs are bound to (UW/tele photos); null = the logical/selected camera.
+    // Physical camera the outputs are bound to (UW/tele in lens mode); null = the opened camera.
     private var streamPhysicalId: String? = null
-    // Zoom ratio on the logical camera, used instead of a physical stream for UW/tele video.
+    // Zoom ratio in zoom mode; the HAL switches lenses itself as it changes. Null in lens mode.
+    @Volatile
     private var zoomRatio: Float? = null
     @Volatile
     private var lastActivePhysicalId: String? = null
@@ -115,6 +198,12 @@ class CameraController(context: Context) {
 
     var liveListener: ((LiveValues) -> Unit)? = null
 
+    /** Called on the main thread when an open camera is lost (error or disconnect). */
+    var deviceLostListener: ((String) -> Unit)? = null
+
+    /** Per preview frame, on the camera thread: sensor timestamp, active physical lens, zoom. */
+    var frameInfoListener: ((timestampNs: Long, physicalId: String?, zoom: Float?) -> Unit)? = null
+
     val lenses: List<Lens> by lazy { Lens.discover(cameraManager) }
 
     lateinit var lens: Lens
@@ -128,26 +217,71 @@ class CameraController(context: Context) {
         private set
 
     /**
-     * Picks [selected] and its capture/preview sizes; call before [open].
+     * Picks the camera and its sizes; call before [open].
      *
-     * Photos from UW/tele stream straight from that physical camera. Video can't: this
-     * MediaTek HAL stops feeding the encoder from a physical stream after the first frame
-     * (encoder buffers are never returned, the whole pipeline stalls). So for [forVideo] the
-     * logical camera is used with a zoom ratio, and the HAL switches to the lens itself.
+     * Zoom mode (default): the opened camera (logical back, or front) is driven by
+     * CONTROL_ZOOM_RATIO, and the HAL switches between UW/main/tele itself, seamlessly, with
+     * its own per-lens tuning. No RAW stream: a logical RAW can't follow the lens switches.
+     *
+     * Lens mode ([lensMode], for RAW): UW/tele stream straight from that physical camera so the
+     * DNG is guaranteed to be that lens; zoom is off. Photo only: this MediaTek HAL feeds a video
+     * encoder just one frame from a physical stream, then stalls the pipeline.
+     *
+     * Back-camera 60 fps [video] runs on the vendor video camera when this phone has it: through
+     * the public camera, Xiaomi keeps UW and tele at 30 fps (and the HAL aborts if pushed to 60).
+     *
+     * [videoFps] 60 is used only where the camera supports it.
      */
-    fun selectLens(selected: Lens, forVideo: Boolean): Info {
-        val viaZoom = forVideo && selected.physicalId != null
-        streamPhysicalId = if (viaZoom) null else selected.physicalId
-        val chars = cameraManager.getCameraCharacteristics(streamPhysicalId ?: selected.cameraId)
-        zoomRatio = if (viaZoom) zoomRatioFor(selected, chars) else null
-        lastActivePhysicalId = null
+    fun select(
+        selected: Lens,
+        lensMode: Boolean,
+        video: Boolean,
+        videoFps: Int,
+        initialZoom: Float? = null,
+        allowVendorVideo: Boolean = true,
+        preferPreviewEis: Boolean = false,
+    ): Info {
+        streamPhysicalId = if (lensMode) selected.physicalId else null
+        // 0x8004 is only the 60 fps vendor mode; skipped when single-lens 60fps uses Device 0 + GPU HDR.
+        vendorSession = allowVendorVideo && video && videoFps == HIGH_VIDEO_FPS && !lensMode && !selected.front &&
+            vendorVideoAvailable && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        openCameraId = if (vendorSession) VENDOR_VIDEO_CAMERA_ID else selected.cameraId
+        val chars = cameraManager.getCameraCharacteristics(streamPhysicalId ?: openCameraId)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+        val vendorEis = if (vendorSession && videoStabilizationEnabled) vendorEisKeys(chars) else emptyList()
+        // MediaTek vendor VHDR/AINR session keys abort camerahalserver (code 4) at 60 fps and
+        // report vhdrResult=0 on dual physical streams; GPU Smart HDR + ETTR + TNR handles video HDR.
+        hwVhdrRequested = false
+        hwAinrRequested = false
+        vendorKeys = vendorEis
+        vhdrResultKey = findResultIntKey(chars, VENDOR_VHDR_RESULT)
+        lastLoggedVhdrResult = -1
+        telemetry?.apply {
+            vhdrRequested = hwVhdrRequested
+            ainrRequested = hwAinrRequested
+            vhdrResult = 0
+        }
+
+        val zoomRange = if (!lensMode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.takeIf { it.upper > it.lower }?.let { range ->
+                if (!vendorSession) return@let range
+                // The vendor camera zooms to 100x; keep the public camera's (photo) limit.
+                val publicUpper = cameraManager.getCameraCharacteristics(selected.cameraId)
+                    .get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper ?: range.upper
+                Range(range.lower, minOf(range.upper, publicUpper))
+            }
+        } else {
+            null
+        }
+        zoomRatio = zoomRange?.let { range -> (initialZoom ?: presetZoom(selected, range)).coerceIn(range.lower, range.upper) }
+        lastActivePhysicalId = null
+
         val jpegSize = CameraSizeUtils.largestSize(map.getOutputSizes(ImageFormat.JPEG))
         val previewSize = CameraSizeUtils.choosePreviewSize(map, jpegSize)
         val rawCapable = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW in
             (chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0))
         val rawSize = map.getOutputSizes(ImageFormat.RAW_SENSOR)
-            ?.takeIf { rawCapable && it.isNotEmpty() }
+            ?.takeIf { lensMode && rawCapable && it.isNotEmpty() }
             ?.let(CameraSizeUtils::largestSize)
 
         lens = selected
@@ -156,20 +290,167 @@ class CameraController(context: Context) {
         capabilities = CameraCapabilities.from(chars)
         lensShadingMapSupported = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
             ?.contains(CameraMetadata.STATISTICS_LENS_SHADING_MAP_MODE_ON) == true
-        videoFpsRange = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.filter { it.upper == VIDEO_FPS }
-            ?.maxByOrNull { it.lower }
-        val videoSize = CameraSizeUtils.chooseVideoSize(map, VIDEO_FRAME_NS)
-        val videoPreviewSize = CameraSizeUtils.choosePreviewSize(map, videoSize)
-        info = Info(selected, hardwareLevelName(chars), jpegSize, previewSize, rawSize, videoSize, videoPreviewSize)
+        val faceModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES) ?: IntArray(0)
+        faceDetectMode = when {
+            CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE in faceModes -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE
+            CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL in faceModes -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL
+            else -> CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
+        }
+        chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let { rect ->
+            activeArrayWidth = rect.width().coerceAtLeast(1).toFloat()
+            activeArrayHeight = rect.height().coerceAtLeast(1).toFloat()
+        }
+
+        val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
+        val fps = if (fpsRanges.any { it.upper == videoFps && it.lower == videoFps }) videoFps else DEFAULT_VIDEO_FPS
+        videoFpsRange = fpsRanges.filter { it.upper == fps }.maxByOrNull { it.lower }
+        videoFrameNs = 1_000_000_000L / fps
+        // Optimal 1080p Full HD across all video modes (1:1 with preview, compact HEVC, fast GPU HDR);
+        // photos continue using full sensor resolution (jpegSize / rawSize untouched).
+        val videoSize = if (vendorSession) VENDOR_VIDEO_SIZE else {
+            CameraSizeUtils.chooseVideoSize(map, videoFrameNs, VIDEO_MAX_WIDTH)
+        }
+        val videoPreviewSize = if (vendorSession) VENDOR_VIDEO_SIZE else CameraSizeUtils.choosePreviewSize(map, videoSize)
+
+        oisSupported = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+            ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+        // Single-lens 1x modes (HDR 60p and 1x Horizon Lock) stay strictly on Main 1x and never
+        // cross UW -> main, so PREVIEW_STABILIZATION stabilizes both preview and recording in hardware.
+        val usePreviewEis = video && !vendorSession && (fps == HIGH_VIDEO_FPS || preferPreviewEis)
+        eisMode = when {
+            !videoStabilizationEnabled || vendorSession -> null
+            usePreviewEis && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in eisModes ->
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON in eisModes -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in eisModes ->
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+            else -> null
+        }
+
+        info = Info(
+            selected, hardwareLevelName(chars), jpegSize, previewSize, rawSize, rawCapable, videoSize, videoPreviewSize,
+            fps, zoomRange, Stabilization(oisSupported, eisMode != null || vendorEis.isNotEmpty()),
+            vendorSession,
+        )
+        Log.d(TAG, "Select ${selected.key}: camera $openCameraId${if (vendorSession) " (vendor video)" else ""}, vendor keys ${vendorKeys.map { it.name }}")
         return info
     }
 
-    /** Wider-than-main lenses use the logical camera's widest ratio; longer ones their own factor. */
-    private fun zoomRatioFor(lens: Lens, logical: CameraCharacteristics): Float? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        val range = logical.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) ?: return null
-        return if (lens.zoomFactor < 1f) range.lower else lens.zoomFactor.coerceIn(range.lower, range.upper)
+    /** MediaTek's own EIS switches, the vendor camera's working substitute for the standard key. */
+    private fun vendorEisKeys(chars: CameraCharacteristics): List<VendorKey> =
+        listOfNotNull(intKey(chars, VENDOR_EIS_MODE, 1), intKey(chars, VENDOR_PREVIEW_EIS, 1)).takeIf { it.size == 2 }.orEmpty()
+
+    /**
+     * MediaTek hardware Video HDR (staggered/DCG VHDR) + NPU Video AINR session/request keys,
+     * enabled only when the camera characteristics advertise the corresponding mode values.
+     */
+    private fun videoHdrAinrKeys(chars: CameraCharacteristics): List<VendorKey> {
+        val keys = mutableListOf<VendorKey>()
+        val hdrVideoModes = charIntArray(chars, VENDOR_AVAILABLE_HDR_VIDEO_MODES)
+        if (hdrVideoModes != null && VENDOR_HDR_VIDEO_ON in hdrVideoModes) {
+            intKey(chars, VENDOR_SESSION_HDR_MODE, VENDOR_HDR_VIDEO_ON)?.let(keys::add)
+            intKey(chars, VENDOR_HDR_MODE, VENDOR_HDR_VIDEO_ON)?.let(keys::add)
+        }
+        val ainrModes = charIntArray(chars, VENDOR_AVAILABLE_VIDEO_AINR_MODES)
+        if (ainrModes != null && 1 in ainrModes) {
+            intKey(chars, VENDOR_VIDEO_AINR_MODES, 1)?.let(keys::add)
+        }
+        return keys
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun charIntArray(chars: CameraCharacteristics, name: String): IntArray? {
+        val key = chars.keys.firstOrNull { it.name == name } as? CameraCharacteristics.Key<IntArray> ?: return null
+        return runCatching { chars.get(key) }.getOrNull()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun findResultIntKey(chars: CameraCharacteristics, name: String): CaptureResult.Key<IntArray>? =
+        chars.availableCaptureResultKeys.firstOrNull { it.name == name } as? CaptureResult.Key<IntArray>
+
+    private fun findKey(chars: CameraCharacteristics, name: String): CaptureRequest.Key<*>? {
+        val sessionKeys = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) chars.availableSessionKeys else emptyList()
+        return (sessionKeys + chars.availableCaptureRequestKeys).firstOrNull { it.name == name }
+    }
+
+    // Vendor tags have no public type; MediaTek's are int32 arrays.
+    @Suppress("UNCHECKED_CAST")
+    private fun intKey(chars: CameraCharacteristics, name: String, value: Int): VendorKey? =
+        (findKey(chars, name) as CaptureRequest.Key<IntArray>?)?.let { key -> VendorKey(name) { it.set(key, intArrayOf(value)) } }
+
+    /**
+     * Every value the HAL treats as a session key, for video. They go into the session parameters
+     * AND every request, identically: a request whose session key differs from the session makes
+     * the HAL reconfigure, and on the vendor camera Xiaomi reconfigures as op mode 0x9200, which
+     * aborts camerahalserver.
+     */
+    private fun applySessionKeys(builder: CaptureRequest.Builder) {
+        if (mode != Mode.VIDEO) return
+        videoFpsRange?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        if (oisSupported) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+        }
+        if (!vendorSession) {
+            val eis = if (dualSession) null else eisMode
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eis ?: CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        }
+        vendorKeys.forEach { it.apply(builder) }
+    }
+
+    /** Zoom ratio that frames like [lens]: UW = the widest ratio, front/main = 1x, tele = its factor. */
+    fun presetZoom(lens: Lens, range: Range<Float>): Float = when {
+        lens.front -> 1f
+        lens.zoomFactor < 1f -> range.lower
+        else -> lens.zoomFactor.coerceIn(range.lower, range.upper)
+    }
+
+    /** Current zoom ratio, or null in lens mode. */
+    val zoom: Float?
+        get() = zoomRatio
+
+    /** Changes zoom in place (no session rebuild); cheap enough to call every animation frame. */
+    fun setZoom(ratio: Float) {
+        val range = info.zoomRange ?: return
+        zoomRatio = ratio.coerceIn(range.lower, range.upper)
+        // A dual session's zoom is drawn by the GPU; the camera stays at 1x.
+        if (!dualSession) submitPreviewRequest()
+    }
+
+    // (physical id, callback) waiting for the HAL to report that camera as active.
+    private val activeWaiter = AtomicReference<Pair<String, Runnable>?>(null)
+
+    /** The main back lens's physical camera (the logical camera's member that is no other lens). */
+    val mainPhysicalId: String? by lazy {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return@lazy null
+        val others = lenses.mapNotNull { it.physicalId }.toSet()
+        lenses.firstOrNull { !it.front }?.let { back ->
+            cameraManager.getCameraCharacteristics(back.cameraId).physicalCameraIds.firstOrNull { it !in others }
+        }
+    }
+
+    /**
+     * Zooming out onto a wider lens: this HAL only brings it up once asked for a view the current
+     * lens can't give, then sends no frames while it starts. Mid-animation that reads as a stall
+     * and a jump (measured +47% in one frame from 1x). So go to [zoom], just past the switch,
+     * wait for [physicalId] to become active (or [timeoutMs]), then run [ready] on the main
+     * thread; the zoom animation starts from there.
+     */
+    fun prepareLens(physicalId: String, zoom: Float, timeoutMs: Long, ready: () -> Unit) {
+        val range = info.zoomRange
+        if (range == null || lastActivePhysicalId == physicalId) return ready()
+        val callback = Runnable(ready)
+        activeWaiter.getAndSet(physicalId to callback)
+        setZoom(zoom)
+        mainHandler.postDelayed({
+            val waiter = activeWaiter.get()
+            if (waiter?.second === callback && activeWaiter.compareAndSet(waiter, null)) {
+                Log.d(TAG, "Camera $physicalId not active after $timeoutMs ms, zooming anyway")
+                callback.run()
+            }
+        }, timeoutMs)
     }
 
     /**
@@ -178,11 +459,13 @@ class CameraController(context: Context) {
      */
     private fun lensResult(result: TotalCaptureResult): CaptureResult {
         val physicalId = streamPhysicalId ?: return result
-        val physical = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            result.physicalCameraTotalResults[physicalId]
-        } else {
-            @Suppress("DEPRECATION")
-            result.physicalCameraResults[physicalId]
+        val physical = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> result.physicalCameraTotalResults[physicalId]
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P -> {
+                @Suppress("DEPRECATION")
+                result.physicalCameraResults[physicalId]
+            }
+            else -> null
         }
         if (!physicalResultLogged) {
             physicalResultLogged = true
@@ -199,29 +482,39 @@ class CameraController(context: Context) {
     fun captureOrientation(deviceOrientation: Int): Int = jpegOrientation(deviceOrientation)
 
     @SuppressLint("MissingPermission")
-    suspend fun open(): CameraDevice = suspendCancellableCoroutine { cont ->
-        cameraManager.openCamera(lens.cameraId, object : CameraDevice.StateCallback() {
-            override fun onOpened(camera: CameraDevice) {
-                if (cont.isActive) {
-                    device = camera
-                    cont.resume(camera)
-                } else {
-                    camera.close()
+    suspend fun open(): CameraDevice = withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { cont ->
+            cameraManager.openCamera(openCameraId, object : CameraDevice.StateCallback() {
+                override fun onOpened(camera: CameraDevice) {
+                    if (cont.isActive) {
+                        device = camera
+                        cont.resume(camera)
+                    } else {
+                        camera.close()
+                    }
                 }
-            }
 
-            override fun onDisconnected(camera: CameraDevice) {
-                camera.close()
-                if (device === camera) device = null
-                if (cont.isActive) cont.resumeWithException(IllegalStateException("Kamera terputus"))
-            }
+                override fun onDisconnected(camera: CameraDevice) = lost(camera, "Kamera terputus")
 
-            override fun onError(camera: CameraDevice, error: Int) {
-                camera.close()
-                if (device === camera) device = null
-                if (cont.isActive) cont.resumeWithException(IllegalStateException("Camera error code $error"))
-            }
-        }, cameraHandler)
+                override fun onError(camera: CameraDevice, error: Int) = lost(camera, "Camera error code $error")
+
+                private fun lost(camera: CameraDevice, reason: String) {
+                    camera.close()
+                    val wasOpen = device === camera
+                    if (wasOpen) {
+                        device = null
+                        session = null
+                    }
+                    if (cont.isActive) {
+                        cont.resumeWithException(IllegalStateException(reason))
+                    } else if (wasOpen) {
+                        // After a successful open: e.g. the camera HAL process crashed and restarted.
+                        Log.w(TAG, "Camera lost while running: $reason")
+                        mainHandler.post { deviceLostListener?.invoke(reason) }
+                    }
+                }
+            }, cameraHandler)
+        }
     }
 
     /** Photo session: preview + full-size JPEG (+ RAW when the sensor offers it). */
@@ -256,6 +549,66 @@ class CameraController(context: Context) {
         submitPreviewRequest()
     }
 
+    /**
+     * Video session for the GPU pipeline: the camera only feeds [input]; the pipeline draws the
+     * preview and, while recording, the encoder. Its buffers carry monotonic timestamps, the
+     * clock the recorder's audio uses.
+     */
+    /**
+     * Video session with two lenses streaming at once, straight from their physical cameras
+     * ([streams]: surface and physical camera id), for the GPU to zoom across (DualZoomPipeline).
+     * The HAL doesn't switch lenses or zoom then; EIS is off (it doesn't apply to physical streams).
+     */
+    suspend fun startDualVideoSession(streams: List<Pair<Surface, String>>) {
+        val camera = device ?: error("Kamera belum dibuka")
+        previewSurface = streams.first().first
+        extraTargets = streams.drop(1).map { it.first }
+        recorderSurface = null
+        mode = Mode.VIDEO
+        dualSession = true
+
+        session = createSession(
+            camera,
+            streams.map { it.first },
+            monotonicTimestamp = true,
+            physicalIds = streams.map { it.second },
+        )
+        submitPreviewRequest()
+    }
+
+    /**
+     * Moves a dual session to another pair of lenses. This HAL only takes the new pair after the
+     * device is closed and has rested (~0.3 s, probed); straight away it aborts.
+     *
+     * Runs the blocking close/open/configure IPC calls on Dispatchers.IO so the UI thread and
+     * zoom ValueAnimator never stall.
+     */
+    suspend fun switchDualPair(streams: List<Pair<Surface, String>>) {
+        withContext(Dispatchers.IO) {
+            val oldSession = session
+            session = null
+            val oldDevice = device
+            device = null
+            oldSession?.close()
+            oldDevice?.close()
+        }
+        delay(DUAL_PAIR_SWITCH_PAUSE_MS)
+        open()
+        startDualVideoSession(streams)
+    }
+
+    suspend fun startPipelineVideoSession(input: Surface) {
+        val camera = device ?: error("Kamera belum dibuka")
+        previewSurface = input
+        extraTargets = emptyList()
+        recorderSurface = null
+        mode = Mode.VIDEO
+        dualSession = false
+
+        session = createSession(camera, listOf(input), monotonicTimestamp = true)
+        submitPreviewRequest()
+    }
+
     fun setRecording(enabled: Boolean) {
         recording = enabled
         Log.d(TAG, "Recording ${if (enabled) "start" else "stop"} on ${lens.key}, video ${info.videoSize}, preview ${info.videoPreviewSize}")
@@ -268,12 +621,32 @@ class CameraController(context: Context) {
         submitPreviewRequest()
     }
 
+    /**
+     * Dynamically adjusts highlight-protection AE offset (in EV stops, <= 0) during video HDR.
+     * No-op if manual exposure is active or the integer EV step count hasn't changed.
+     */
+    fun setHdrAutoEvStops(evStops: Float) {
+        val evRange = capabilities.evRange ?: return
+        val step = capabilities.evStep
+        if (step <= 0f) return
+        val wantedSteps = if (mode == Mode.VIDEO && videoHdrEnabled && settings.exposureAuto) {
+            (evStops / step).roundToInt().coerceIn(evRange.lower, 0)
+        } else {
+            0
+        }
+        if (wantedSteps == hdrAutoEvSteps) return
+        hdrAutoEvSteps = wantedSteps
+        submitPreviewRequest()
+    }
+
     private fun submitPreviewRequest() {
+        if (device == null) return
         val captureSession = session ?: return
         val surface = previewSurface ?: return
         try {
             val template = if (mode == Mode.VIDEO) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             val request = buildRequest(captureSession.device, template, surface, repeating = true)
+            extraTargets.forEach(request::addTarget)
             if (mode == Mode.VIDEO && recording) recorderSurface?.let(request::addTarget)
             captureSession.setRepeatingRequest(request.build(), previewCallback, cameraHandler)
         } catch (e: CameraAccessException) {
@@ -293,8 +666,15 @@ class CameraController(context: Context) {
             addTarget(target)
             set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                zoomRatio?.let { set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
+                (if (dualSession) 1f else zoomRatio)?.let { set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
             }
+            if (oisSupported) {
+                set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
+            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
+                set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode)
+            }
+            applySessionKeys(this)
             applyExposure(this)
             applyFocus(this)
             applyWhiteBalance(this)
@@ -308,30 +688,37 @@ class CameraController(context: Context) {
         val video = mode == Mode.VIDEO
         if (s.exposureAuto || !capabilities.manualExposure) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            if (video) videoFpsRange?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            val ev = capabilities.evRange
+            val extra = if (video && videoHdrEnabled) hdrAutoEvSteps else 0
+            if (ev != null) {
+                builder.set(
+                    CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                    (s.evSteps + extra).coerceIn(ev.lower, ev.upper),
+                )
+            }
             return
         }
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         builder.set(CaptureRequest.SENSOR_SENSITIVITY, s.iso)
         if (video) {
-            // Fixed frame duration keeps the encoder at a steady 30 fps.
-            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, minOf(s.exposureNs, VIDEO_FRAME_NS))
-            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, VIDEO_FRAME_NS)
+            // Fixed frame duration keeps the encoder at a steady frame rate.
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, minOf(s.exposureNs, videoFrameNs))
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, videoFrameNs)
         } else {
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, s.exposureNs)
             // Frame duration must cover the exposure; otherwise aim for ~30 fps preview.
-            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(s.exposureNs, VIDEO_FRAME_NS))
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(s.exposureNs, PREVIEW_FRAME_NS))
         }
     }
 
     private fun applyProcessing(builder: CaptureRequest.Builder, previewOnly: Boolean) {
         val s = settings
         val nrModes = capabilities.noiseReductionModes
-        if (s.noiseReductionMode in nrModes) {
+        val nr = if (s.noiseReductionMode == ManualSettings.NR_AUTO) autoNoiseReduction(nrModes) else s.noiseReductionMode
+        if (nr in nrModes) {
             val fast = CaptureRequest.NOISE_REDUCTION_MODE_FAST
-            val useFast = previewOnly && s.noiseReductionMode == CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY &&
-                fast in nrModes
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, if (useFast) fast else s.noiseReductionMode)
+            val useFast = previewOnly && nr == CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY && fast in nrModes
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, if (useFast) fast else nr)
         }
         val edgeModes = capabilities.edgeModes
         if (s.edgeMode in edgeModes) {
@@ -339,6 +726,21 @@ class CameraController(context: Context) {
             val useFast = previewOnly && s.edgeMode == CaptureRequest.EDGE_MODE_HIGH_QUALITY && fast in edgeModes
             builder.set(CaptureRequest.EDGE_MODE, if (useFast) fast else s.edgeMode)
         }
+    }
+
+    /**
+     * NR strength from the metered ISO: in good light the ISP's high-quality NR smears hair and
+     * fabric for no visible noise gain (measured on tele: half the fine detail of the main lens
+     * at ISO 76), so it only ramps up as noise actually appears.
+     */
+    private fun autoNoiseReduction(available: IntArray): Int {
+        val iso = lastIso ?: return CaptureRequest.NOISE_REDUCTION_MODE_FAST
+        val wanted = when {
+            iso < AUTO_NR_OFF_BELOW_ISO -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
+            iso < AUTO_NR_FAST_BELOW_ISO -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
+            else -> CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+        }
+        return if (wanted in available) wanted else available.lastOrNull() ?: wanted
     }
 
     private fun applyFocus(builder: CaptureRequest.Builder) {
@@ -385,11 +787,60 @@ class CameraController(context: Context) {
             lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             lastFocusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            val wbGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
+            val estKelvin = wbGains?.let { capabilities.whiteBalance?.estimateKelvin(it) }
+            telemetry?.let { t ->
+                lastIso?.let { t.iso = it }
+                lastExposureNs?.let { t.exposureNs = it }
+                estKelvin?.let { t.kelvin = it }
+                if (wbGains != null) {
+                    t.rGain = wbGains.red
+                    t.gGain = (wbGains.greenEven + wbGains.greenOdd) * 0.5f
+                    t.bGain = wbGains.blue
+                }
+                vhdrResultKey?.let { key ->
+                    runCatching { total.get(key)?.firstOrNull() }.getOrNull()?.let { v ->
+                        t.vhdrResult = v
+                        if (v != lastLoggedVhdrResult) {
+                            lastLoggedVhdrResult = v
+                            Log.d(TAG, "Hardware VHDR result on camera $openCameraId (dual=$dualSession): $v")
+                        }
+                    }
+                }
+            }
+            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
+                val faces = result.get(CaptureResult.STATISTICS_FACES)
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: total.get(CaptureResult.STATISTICS_FACES)
+                val count = faces?.size ?: 0
+                telemetry?.faceCount = count
+                val listener = faceListener
+                if (listener != null) {
+                    val primary = faces?.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }
+                    if (primary != null) {
+                        val b = primary.bounds
+                        val cx = (b.exactCenterX() / activeArrayWidth).coerceIn(0f, 1f)
+                        val cy = (b.exactCenterY() / activeArrayHeight).coerceIn(0f, 1f)
+                        val rx = (b.width() * 0.5f / activeArrayWidth).coerceIn(0.03f, 0.5f)
+                        val ry = (b.height() * 0.5f / activeArrayHeight).coerceIn(0.03f, 0.5f)
+                        listener(true, cx, cy, rx, ry)
+                    } else {
+                        listener(false, 0.5f, 0.5f, 0.15f, 0.15f)
+                    }
+                }
+            }
             if (zoomRatio != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val active = total.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
                 if (active != lastActivePhysicalId) {
                     Log.d(TAG, "Lens ${lens.key} via zoom ${zoomRatio}x: HAL active physical camera $active")
                     lastActivePhysicalId = active
+                }
+                activeWaiter.get()?.let { waiter ->
+                    if (waiter.first == active && activeWaiter.compareAndSet(waiter, null)) mainHandler.post(waiter.second)
+                }
+                frameInfoListener?.let { listener ->
+                    val zoom = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) total.get(CaptureResult.CONTROL_ZOOM_RATIO) else null
+                    total.get(CaptureResult.SENSOR_TIMESTAMP)?.let { listener(it, active, zoom) }
                 }
             }
 
@@ -398,12 +849,10 @@ class CameraController(context: Context) {
             lastLivePostMs = now
 
             val live = LiveValues(
-                iso = result.get(CaptureResult.SENSOR_SENSITIVITY),
-                exposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME),
-                focusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE),
-                kelvin = result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let {
-                    capabilities.whiteBalance?.estimateKelvin(it)
-                },
+                iso = lastIso,
+                exposureNs = lastExposureNs,
+                focusDiopters = lastFocusDiopters,
+                kelvin = estKelvin,
                 activePhysicalId = lastActivePhysicalId,
             )
             mainHandler.post { liveListener?.invoke(live) }
@@ -412,10 +861,11 @@ class CameraController(context: Context) {
         override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
             failedFrames++
             if (failedFrames <= 5 || failedFrames % 30 == 0) {
+                val physicalId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) failure.physicalCameraId else null
                 Log.w(
                     TAG,
                     "Repeating frame ${failure.frameNumber} failed on ${lens.key}: reason ${failure.reason}, " +
-                        "image captured ${failure.wasImageCaptured()}, physical ${failure.physicalCameraId} " +
+                        "image captured ${failure.wasImageCaptured()}, physical $physicalId " +
                         "(total failed $failedFrames)",
                 )
             }
@@ -427,35 +877,55 @@ class CameraController(context: Context) {
         }
     }
 
+    @SuppressLint("WrongConstant")
     private suspend fun createSession(
         camera: CameraDevice,
         targets: List<Surface>,
-    ): CameraCaptureSession = suspendCancellableCoroutine { cont ->
-        val callback = object : CameraCaptureSession.StateCallback() {
-            override fun onConfigured(session: CameraCaptureSession) {
-                if (cont.isActive) cont.resume(session) else session.close()
-            }
+        monotonicTimestamp: Boolean = false,
+        physicalIds: List<String?>? = null,
+    ): CameraCaptureSession = withContext(Dispatchers.IO) {
+        suspendCancellableCoroutine { cont ->
+            val callback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (cont.isActive) cont.resume(session) else session.close()
+                }
 
-            override fun onConfigureFailed(session: CameraCaptureSession) {
-                if (cont.isActive) {
-                    cont.resumeWithException(IllegalStateException("Konfigurasi sesi kamera gagal"))
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(IllegalStateException("Konfigurasi sesi kamera gagal"))
+                    }
                 }
             }
-        }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val config = SessionConfiguration(
-                SessionConfiguration.SESSION_REGULAR,
-                targets.map { surface ->
-                    OutputConfiguration(surface).apply { streamPhysicalId?.let(::setPhysicalCameraId) }
-                },
-                cameraExecutor,
-                callback,
-            )
-            camera.createCaptureSession(config)
-        } else {
-            @Suppress("DEPRECATION")
-            camera.createCaptureSession(targets, callback, cameraHandler)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val config = SessionConfiguration(
+                    if (vendorSession) VENDOR_VIDEO_SESSION_TYPE else SessionConfiguration.SESSION_REGULAR,
+                    targets.mapIndexed { i, surface ->
+                        OutputConfiguration(surface).apply {
+                            (physicalIds?.getOrNull(i) ?: streamPhysicalId)?.let(::setPhysicalCameraId)
+                            if (monotonicTimestamp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                setTimestampBase(OutputConfiguration.TIMESTAMP_BASE_MONOTONIC)
+                            }
+                        }
+                    },
+                    cameraExecutor,
+                    callback,
+                )
+                if (mode == Mode.VIDEO) {
+                    // The HAL picks the sensor modes (60 fps on UW/tele too) from these at configure time.
+                    // Dual physical streams always keep logical zoom at 1x (matching buildRequest).
+                    config.sessionParameters = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            (if (dualSession) 1f else zoomRatio)?.let { set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
+                        }
+                        applySessionKeys(this)
+                    }.build()
+                }
+                camera.createCaptureSession(config)
+            } else {
+                @Suppress("DEPRECATION")
+                camera.createCaptureSession(targets, callback, cameraHandler)
+            }
         }
     }
 
@@ -590,7 +1060,7 @@ class CameraController(context: Context) {
                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                 set(CaptureRequest.SENSOR_SENSITIVITY, iso)
                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns)
-                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(ns, VIDEO_FRAME_NS))
+                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(ns, PREVIEW_FRAME_NS))
                 if (focus != null && capabilities.manualFocus) {
                     set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                     set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
@@ -694,6 +1164,7 @@ class CameraController(context: Context) {
     }
 
     fun close() {
+        activeWaiter.set(null)
         session?.close()
         session = null
         device?.close()
@@ -704,7 +1175,10 @@ class CameraController(context: Context) {
         rawReader = null
         previewSurface = null
         recorderSurface = null
+        extraTargets = emptyList()
+        dualSession = false
         recording = false
+        hdrAutoEvSteps = 0
     }
 
     fun release() {
@@ -723,11 +1197,34 @@ class CameraController(context: Context) {
         }
 
     companion object {
-        const val VIDEO_FPS = 30
-        const val VIDEO_FRAME_NS = 1_000_000_000L / VIDEO_FPS
+        const val DEFAULT_VIDEO_FPS = 30
+        // How far past a lens's own zoom to go when preparing the next wider lens (see prepareLens).
+        const val PREPARE_ZOOM_FACTOR = 0.98f
+        const val DUAL_PAIR_SWITCH_PAUSE_MS = 300L
+        const val VIDEO_MAX_WIDTH = 1920
+        const val HIGH_VIDEO_FPS = 60
+        private const val PREVIEW_FRAME_NS = 1_000_000_000L / 30
+        private const val AUTO_NR_OFF_BELOW_ISO = 200
+        private const val AUTO_NR_FAST_BELOW_ISO = 800
         private const val TAG = "zeMaster"
         private const val LIVE_UPDATE_INTERVAL_MS = 150L
         private const val MAX_BRACKET_NS = 125_000_000L
+
+        // Hidden logical back camera (physical 2/3/4) the stock camera records video from. With
+        // MI video session type 0x8004 the HAL runs every lens, UW and tele included, at 60 fps.
+
+        private const val VENDOR_VIDEO_CAMERA_ID = "5"
+        private const val VENDOR_VIDEO_SESSION_TYPE = 0x8004
+        private val VENDOR_VIDEO_SIZE = Size(1920, 1080)
+        private const val VENDOR_EIS_MODE = "com.mediatek.eisfeature.eismode"
+        private const val VENDOR_PREVIEW_EIS = "com.mediatek.eisfeature.previeweis"
+        private const val VENDOR_AVAILABLE_HDR_VIDEO_MODES = "com.mediatek.hdrfeature.availableHdrModesVideo"
+        private const val VENDOR_SESSION_HDR_MODE = "com.mediatek.hdrfeature.SessionParamhdrMode"
+        private const val VENDOR_HDR_MODE = "com.mediatek.hdrfeature.hdrMode"
+        private const val VENDOR_VHDR_RESULT = "com.mediatek.hdrfeature.vhdrResult"
+        private const val VENDOR_HDR_VIDEO_ON = 3
+        private const val VENDOR_AVAILABLE_VIDEO_AINR_MODES = "com.mediatek.videoainrfeature.videoAinrAvailableModes"
+        private const val VENDOR_VIDEO_AINR_MODES = "com.mediatek.videoainrfeature.videoAinrModes"
         private val IDENTITY_TRANSFORM = ColorSpaceTransform(
             intArrayOf(1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1)
         )

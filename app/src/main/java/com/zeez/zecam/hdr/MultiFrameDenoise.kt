@@ -73,7 +73,16 @@ object MultiFrameDenoise {
         OpenCv.ensureLoaded()
         val clock = StageClock()
         val frames = coroutineScope {
-            jpegs.map { async { Imgcodecs.imdecode(MatOfByte(*it), Imgcodecs.IMREAD_COLOR) } }.awaitAll()
+            jpegs.map {
+                async {
+                    val buf = MatOfByte(*it)
+                    try {
+                        Imgcodecs.imdecode(buf, Imgcodecs.IMREAD_COLOR)
+                    } finally {
+                        buf.release()
+                    }
+                }
+            }.awaitAll()
         }
         clock.mark("decode")
 
@@ -99,6 +108,7 @@ object MultiFrameDenoise {
         val h = frames[0].rows()
         val out = Mat(h, w, CvType.CV_8UC3)
         val encoded = MatOfByte()
+        val encodeParams = MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95)
         try {
             coroutineScope {
                 val tiles = (0 until h step TILE).flatMap { y -> (0 until w step TILE).map { x -> x to y } }
@@ -113,7 +123,7 @@ object MultiFrameDenoise {
             val outGray = gray(out)
             val noiseAfter = noiseSigma(outGray)
             outGray.release()
-            Imgcodecs.imencode(".jpg", out, encoded, MatOfInt(Imgcodecs.IMWRITE_JPEG_QUALITY, 95))
+            Imgcodecs.imencode(".jpg", out, encoded, encodeParams)
             clock.mark("encode")
             Log.d(
                 TAG,
@@ -129,6 +139,7 @@ object MultiFrameDenoise {
             homographies.forEach { it?.release() }
             out.release()
             encoded.release()
+            encodeParams.release()
         }
     }
 
@@ -140,30 +151,39 @@ object MultiFrameDenoise {
         val criteria = TermCriteria(TermCriteria.COUNT + TermCriteria.EPS, 60, 1e-5)
         val w = ref.cols()
         val h = ref.rows()
-        for (gy in 0 until GRID) {
-            for (gx in 0 until GRID) {
-                val cx = PATCH + gx * (w - 2 * PATCH) / (GRID - 1)
-                val cy = PATCH + gy * (h - 2 * PATCH) / (GRID - 1)
-                val rect = Rect(cx - PATCH / 2, cy - PATCH / 2, PATCH, PATCH)
-                val rp = toFloat(ref.submat(rect))
-                val fp = toFloat(frame.submat(rect))
-                val warp = Mat.eye(2, 3, CvType.CV_32F).apply {
-                    put(0, 2, guess.x)
-                    put(1, 2, guess.y)
-                }
-                try {
-                    if (!hasTexture(rp)) continue
-                    Video.findTransformECC(rp, fp, warp, Video.MOTION_TRANSLATION, criteria, Mat(), 5)
-                    src += Point(cx.toDouble(), cy.toDouble())
-                    dst += Point(cx + warp.get(0, 2)[0], cy + warp.get(1, 2)[0])
-                } catch (e: CvException) {
-                    // ECC didn't converge on this patch; RANSAC works with the rest.
-                } finally {
-                    rp.release()
-                    fp.release()
-                    warp.release()
+        val emptyMask = Mat()
+        try {
+            for (gy in 0 until GRID) {
+                for (gx in 0 until GRID) {
+                    val cx = PATCH + gx * (w - 2 * PATCH) / (GRID - 1)
+                    val cy = PATCH + gy * (h - 2 * PATCH) / (GRID - 1)
+                    val rect = Rect(cx - PATCH / 2, cy - PATCH / 2, PATCH, PATCH)
+                    val refSub = ref.submat(rect)
+                    val frameSub = frame.submat(rect)
+                    val rp = toFloat(refSub)
+                    val fp = toFloat(frameSub)
+                    refSub.release()
+                    frameSub.release()
+                    val warp = Mat.eye(2, 3, CvType.CV_32F).apply {
+                        put(0, 2, guess.x)
+                        put(1, 2, guess.y)
+                    }
+                    try {
+                        if (!hasTexture(rp)) continue
+                        Video.findTransformECC(rp, fp, warp, Video.MOTION_TRANSLATION, criteria, emptyMask, 5)
+                        src += Point(cx.toDouble(), cy.toDouble())
+                        dst += Point(cx + warp.get(0, 2)[0], cy + warp.get(1, 2)[0])
+                    } catch (e: CvException) {
+                        // ECC didn't converge on this patch; RANSAC works with the rest.
+                    } finally {
+                        rp.release()
+                        fp.release()
+                        warp.release()
+                    }
                 }
             }
+        } finally {
+            emptyMask.release()
         }
         val from = MatOfPoint2f(*src.toTypedArray())
         val to = MatOfPoint2f(*dst.toTypedArray())
@@ -248,6 +268,7 @@ object MultiFrameDenoise {
             put(1, 2, ey0.toDouble())
         }
         val toFrame = Mat()
+        val emptyGemmSrc = Mat()
         val blur = Mat()
         val tile8 = Mat()
         try {
@@ -258,7 +279,7 @@ object MultiFrameDenoise {
 
             for (k in others) {
                 // x_frame = H * (tile pixel + tile origin)
-                Core.gemm(homographies[k]!!, tileToRef, 1.0, Mat(), 0.0, toFrame)
+                Core.gemm(homographies[k]!!, tileToRef, 1.0, emptyGemmSrc, 0.0, toFrame)
                 Imgproc.warpPerspective(
                     frames[k], aligned8, toFrame, size,
                     Imgproc.INTER_CUBIC + Imgproc.WARP_INVERSE_MAP, Core.BORDER_REFLECT,
@@ -286,10 +307,12 @@ object MultiFrameDenoise {
             Core.addWeighted(acc, 1 + SHARPEN_AMOUNT, blur, -SHARPEN_AMOUNT, 0.0, acc)
             acc.convertTo(tile8, CvType.CV_8UC3, 255.0)
             val inner = tile8.submat(Rect(x - ex0, y - ey0, w, h))
-            inner.copyTo(out.submat(Rect(x, y, w, h)))
+            val outTile = out.submat(Rect(x, y, w, h))
+            inner.copyTo(outTile)
             inner.release()
+            outTile.release()
         } finally {
-            listOf(acc, refLuma, weightSum, aligned8, aligned, luma, weight, weight3, tileToRef, toFrame, blur, tile8)
+            listOf(acc, refLuma, weightSum, aligned8, aligned, luma, weight, weight3, tileToRef, toFrame, emptyGemmSrc, blur, tile8)
                 .forEach(Mat::release)
         }
     }
@@ -315,7 +338,9 @@ object MultiFrameDenoise {
     private fun noiseSigma(gray8: Mat): Double {
         val size = min(NOISE_CROP, min(gray8.cols(), gray8.rows()))
         val rect = Rect((gray8.cols() - size) / 2, (gray8.rows() - size) / 2, size, size)
-        val crop = toFloat(gray8.submat(rect))
+        val sub = gray8.submat(rect)
+        val crop = toFloat(sub)
+        sub.release()
         val blurred = Mat()
         Imgproc.GaussianBlur(crop, blurred, Size(0.0, 0.0), 1.0)
         Core.subtract(crop, blurred, crop)

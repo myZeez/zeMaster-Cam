@@ -46,15 +46,17 @@ data class Lens(
                 val mainFocal = equivalentFocal(back)
                 lenses += Lens("main", backId, null, false, 1f, mainFocal.roundToInt())
 
-                val logical = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in
-                    (back.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0))
                 // Streaming from a specific physical camera needs API 28.
-                if (logical && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    back.physicalCameraIds.forEach { physicalId ->
-                        val focal = equivalentFocal(manager.getCameraCharacteristics(physicalId))
-                        val factor = focal / mainFocal
-                        if (abs(factor - 1) > SAME_LENS_TOLERANCE) {
-                            lenses += Lens("back_$physicalId", backId, physicalId, false, factor.toFloat(), focal.roundToInt())
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val logical = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in
+                        (back.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0))
+                    if (logical) {
+                        back.physicalCameraIds.forEach { physicalId ->
+                            val focal = equivalentFocal(manager.getCameraCharacteristics(physicalId))
+                            val factor = focal / mainFocal
+                            if (abs(factor - 1) > SAME_LENS_TOLERANCE) {
+                                lenses += Lens("back_$physicalId", backId, physicalId, false, factor.toFloat(), focal.roundToInt())
+                            }
                         }
                     }
                 }

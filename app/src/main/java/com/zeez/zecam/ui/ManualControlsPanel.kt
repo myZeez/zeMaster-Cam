@@ -29,7 +29,7 @@ class ManualControlsPanel(
 ) {
 
     private enum class Param(val label: String, val cycles: Boolean = false) {
-        ISO("ISO"), SHUTTER("S"), WB("WB"), FOCUS("F"), NR("NR", true), EDGE("SHARP", true)
+        ISO("ISO"), SHUTTER("S"), EV("EV"), WB("WB"), FOCUS("F"), NR("NR", true), EDGE("SHARP", true)
     }
 
     var settings = ManualSettings()
@@ -50,11 +50,13 @@ class ManualControlsPanel(
     private val chips: Map<Param, TextView> = mapOf(
         Param.ISO to binding.isoChip,
         Param.SHUTTER to binding.shutterChip,
+        Param.EV to binding.evChip,
         Param.WB to binding.wbChip,
         Param.FOCUS to binding.focusChip,
         Param.NR to binding.nrChip,
         Param.EDGE to binding.edgeChip,
     )
+    private val lastChipState = HashMap<Param, String>(Param.entries.size)
 
     init {
         chips.forEach { (param, chip) ->
@@ -83,8 +85,13 @@ class ManualControlsPanel(
         isoSteps = capabilities.isoRange?.let(ControlScales::isoSteps) ?: IntArray(0)
         rebuildShutterSteps()
         settings = settings.copy(
-            noiseReductionMode = coerceMode(settings.noiseReductionMode, capabilities.noiseReductionModes),
+            noiseReductionMode = if (settings.noiseReductionMode == ManualSettings.NR_AUTO) {
+                ManualSettings.NR_AUTO
+            } else {
+                coerceMode(settings.noiseReductionMode, capabilities.noiseReductionModes)
+            },
             edgeMode = coerceMode(settings.edgeMode, capabilities.edgeModes),
+            evSteps = capabilities.evRange?.let { settings.evSteps.coerceIn(it.lower, it.upper) } ?: 0,
         )
         setChipEnabled(Param.ISO, capabilities.manualExposure)
         setChipEnabled(Param.SHUTTER, capabilities.manualExposure)
@@ -127,7 +134,10 @@ class ManualControlsPanel(
         val c = caps ?: return
         settings = when (param) {
             Param.NR -> settings.copy(
-                noiseReductionMode = next(settings.noiseReductionMode, c.noiseReductionModes)
+                noiseReductionMode = next(
+                    settings.noiseReductionMode,
+                    intArrayOf(ManualSettings.NR_AUTO) + c.noiseReductionModes,
+                ),
             )
             Param.EDGE -> settings.copy(edgeMode = next(settings.edgeMode, c.edgeModes))
             else -> return
@@ -151,7 +161,7 @@ class ManualControlsPanel(
         Param.ISO, Param.SHUTTER -> settings.exposureAuto
         Param.WB -> settings.wbAuto
         Param.FOCUS -> settings.focusAuto
-        Param.NR, Param.EDGE -> false
+        Param.EV, Param.NR, Param.EDGE -> false
     }
 
     private fun toggleAuto() {
@@ -164,6 +174,8 @@ class ManualControlsPanel(
                 if (s.wbAuto) seededWhiteBalance(s) else s.copy(wbAuto = true)
             Param.FOCUS ->
                 if (s.focusAuto) seededFocus(s) else s.copy(focusAuto = true)
+            // For EV the AUTO button means "no compensation".
+            Param.EV -> s.copy(evSteps = 0)
             Param.NR, Param.EDGE -> return
         }
         commit()
@@ -183,6 +195,7 @@ class ManualControlsPanel(
                 focusAuto = false,
                 focusDiopters = c.minFocusDiopters * (1f - progress / ControlScales.FOCUS_STEPS.toFloat()),
             )
+            Param.EV -> s.copy(evSteps = (c.evRange ?: return).lower + progress)
             Param.NR, Param.EDGE -> return
         }
         commit()
@@ -215,19 +228,28 @@ class ManualControlsPanel(
     }
 
     private fun refresh() {
+        // Compensation only steers auto-exposure; with manual ISO/shutter it does nothing.
+        caps?.let { setChipEnabled(Param.EV, it.exposureCompensation && settings.exposureAuto) }
         refreshChips()
         refreshSlider()
     }
 
     private fun refreshChips() {
-        chips.forEach { (param, chip) -> chip.text = chipText(param) }
+        chips.forEach { (param, chip) ->
+            val auto = isAuto(param)
+            val isSelected = param == selected
+            val value = valueText(param, auto)
+            val key = "$isSelected|$auto|$value"
+            if (lastChipState[param] != key) {
+                lastChipState[param] = key
+                chip.text = chipText(param, isSelected, auto, value)
+            }
+        }
     }
 
-    private fun chipText(param: Param): CharSequence {
-        val auto = isAuto(param)
-        val value = valueText(param, auto)
+    private fun chipText(param: Param, isSelected: Boolean, auto: Boolean, value: String): CharSequence {
         return SpannableStringBuilder().apply {
-            append(param.label, ForegroundColorSpan(if (param == selected) accent else autoColor),
+            append(param.label, ForegroundColorSpan(if (isSelected) accent else autoColor),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             setSpan(RelativeSizeSpan(0.8f), 0, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             append("\n")
@@ -249,6 +271,7 @@ class ManualControlsPanel(
             Param.WB -> (if (auto) l?.kelvin else settings.wbKelvin)?.let { "${it}K" } ?: "–"
             Param.FOCUS -> (if (auto) l?.focusDiopters else settings.focusDiopters)
                 ?.let { ControlScales.formatFocus(it, calibrated) } ?: "–"
+            Param.EV -> ControlScales.formatEv(settings.evSteps * (caps?.evStep ?: 0f))
             Param.NR -> ControlScales.formatProcessingMode(settings.noiseReductionMode)
             Param.EDGE -> ControlScales.formatProcessingMode(settings.edgeMode)
         }
@@ -263,7 +286,7 @@ class ManualControlsPanel(
         }
         binding.sliderRow.visibility = View.VISIBLE
         val auto = isAuto(param)
-        binding.autoButton.isSelected = auto
+        binding.autoButton.isSelected = if (param == Param.EV) settings.evSteps == 0 else auto
         binding.sliderValue.text = valueText(param, auto)
 
         val slider = binding.valueSlider
@@ -292,6 +315,13 @@ class ManualControlsPanel(
                 val d = if (auto) l?.focusDiopters else settings.focusDiopters
                 if (d != null && c.minFocusDiopters > 0f) {
                     slider.progress = ((1f - d / c.minFocusDiopters) * ControlScales.FOCUS_STEPS).roundToInt()
+                }
+            }
+            Param.EV -> {
+                val range = c.evRange
+                if (range != null) {
+                    slider.max = range.upper - range.lower
+                    slider.progress = settings.evSteps - range.lower
                 }
             }
             Param.NR, Param.EDGE -> binding.sliderRow.visibility = View.GONE

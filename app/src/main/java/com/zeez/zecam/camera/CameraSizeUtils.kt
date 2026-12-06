@@ -15,12 +15,12 @@ object CameraSizeUtils {
     fun largestSize(sizes: Array<Size>): Size =
         sizes.maxBy { it.width.toLong() * it.height }
 
-    /** Largest 16:9 encoder size up to 4K that the sensor can deliver at the target frame rate. */
-    fun chooseVideoSize(map: StreamConfigurationMap, frameDurationNs: Long): Size {
+    /** Largest 16:9 encoder size up to [maxWidth] that the sensor can deliver at the target frame rate. */
+    fun chooseVideoSize(map: StreamConfigurationMap, frameDurationNs: Long, maxWidth: Int): Size {
         val all = map.getOutputSizes(MediaRecorder::class.java)
         val fast = all.filter { map.getOutputMinFrameDuration(MediaRecorder::class.java, it) <= frameDurationNs }
         val wide = fast.filter {
-            abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= 3840
+            abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= maxWidth
         }
         return wide.ifEmpty { fast }.ifEmpty { all.toList() }.maxBy { it.width.toLong() * it.height }
     }

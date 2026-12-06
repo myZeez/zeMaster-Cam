@@ -16,7 +16,10 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
         android:theme="@style/Theme.ZeMaster">
 
         <activity
@@ -28,6 +31,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- TEMPORARY experiment, not for commit -->
+        <activity
+            android:name=".ProbeActivity"
+            android:exported="true" />
     </application>
 
 </manifest>

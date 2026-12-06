@@ -1,5 +1,6 @@
 package com.zeez.zecam.camera
 
+import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaCodec
@@ -32,6 +33,8 @@ class VideoRecorder(
 
     private var recorder: MediaRecorder? = null
     private var output: Pair<Uri, ParcelFileDescriptor>? = null
+    var lastBaseName: String? = null
+        private set
 
     val isRecording: Boolean
         get() = recorder != null
@@ -39,12 +42,14 @@ class VideoRecorder(
     init {
         // Preparing once gives the persistent surface its buffer size before the camera uses it.
         val scratch = File(context.cacheDir, "recorder_init.mp4")
-        newRecorder(withAudio = false).apply {
-            setOutputFile(scratch.absolutePath)
-            prepare()
-            release()
+        val initRecorder = newRecorder(withAudio = false)
+        try {
+            initRecorder.setOutputFile(scratch.absolutePath)
+            initRecorder.prepare()
+        } finally {
+            initRecorder.release()
+            scratch.delete()
         }
-        scratch.delete()
     }
 
     fun start(orientationHint: Int, withAudio: Boolean) {
@@ -112,8 +117,9 @@ class VideoRecorder(
         r.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
         r.setVideoSize(size.width, size.height)
         r.setVideoFrameRate(fps)
-        // ~0.2 bits per pixel per frame: about 50 Mbps for 4K30 HEVC.
-        r.setVideoEncodingBitRate((size.width.toLong() * size.height * fps / 5).toInt())
+        // Efficient HEVC bitrate: ~14 Mbps for 1080p30, ~20 Mbps for 1080p60 (crisp detail, compact files).
+        val effectiveFps = if (fps >= 60) 44L else fps.toLong()
+        r.setVideoEncodingBitRate((size.width.toLong() * size.height * effectiveFps * 2 / 9).toInt())
         if (withAudio) {
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             r.setAudioEncodingBitRate(192_000)
@@ -124,8 +130,12 @@ class VideoRecorder(
         return r
     }
 
+    // Ownership of the returned ParcelFileDescriptor transfers to start() / stop(), which always closes it.
+    @SuppressLint("Recycle")
     private fun createEntry(): Pair<Uri, ParcelFileDescriptor> {
-        val name = "ZEM_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".mp4"
+        val base = "ZEM_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        lastBaseName = base
+        val name = "$base.mp4"
         val values = ContentValues().apply {
             put(MediaStore.Video.Media.DISPLAY_NAME, name)
             put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")

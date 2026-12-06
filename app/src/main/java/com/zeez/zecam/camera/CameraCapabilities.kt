@@ -15,7 +15,12 @@ data class CameraCapabilities(
     /** Subset of OFF / FAST / HIGH_QUALITY the device reports, in that order. */
     val noiseReductionModes: IntArray,
     val edgeModes: IntArray,
+    /** Auto-exposure compensation range, in [evStep] units. */
+    val evRange: Range<Int>?,
+    val evStep: Float,
 ) {
+    val exposureCompensation: Boolean
+        get() = evRange != null && evRange.upper > evRange.lower
     val manualExposure: Boolean
         get() = manualSensor && isoRange != null && exposureRangeNs != null
 
@@ -53,6 +58,8 @@ data class CameraCapabilities(
                     CameraMetadata.EDGE_MODE_FAST,
                     CameraMetadata.EDGE_MODE_HIGH_QUALITY,
                 ),
+                evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE),
+                evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f,
             )
         }
 

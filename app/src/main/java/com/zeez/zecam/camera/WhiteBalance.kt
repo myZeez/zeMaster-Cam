@@ -22,6 +22,13 @@ class WhiteBalance private constructor(
     private val illuminant2Kelvin: Float,
 ) {
 
+    // Precomputed ln(red / blue) for MIN_KELVIN..MAX_KELVIN in ESTIMATE_STEP increments, so
+    // estimateKelvin() allocates nothing on the camera preview callback.
+    private val logRatioTable: FloatArray = FloatArray((MAX_KELVIN - MIN_KELVIN) / ESTIMATE_STEP + 1) { i ->
+        val g = gainsFor(MIN_KELVIN + i * ESTIMATE_STEP)
+        ln(g.red / g.blue)
+    }
+
     fun gainsFor(kelvin: Int): RggbChannelVector {
         val neutral = cameraNeutral(kelvin.toFloat())
         val red = neutral[1] / neutral[0]
@@ -33,17 +40,18 @@ class WhiteBalance private constructor(
 
     /** Inverse of [gainsFor]: the temperature whose red/blue balance best matches [gains]. */
     fun estimateKelvin(gains: RggbChannelVector): Int {
+        if (gains.red <= 0f || gains.blue <= 0f) return 5500
         val target = ln(gains.red / gains.blue)
-        var best = MIN_KELVIN
+        var bestIndex = 0
         var bestError = Float.MAX_VALUE
-        for (k in MIN_KELVIN..MAX_KELVIN step 50) {
-            val g = gainsFor(k)
-            val error = abs(ln(g.red / g.blue) - target)
+        for (i in logRatioTable.indices) {
+            val error = abs(logRatioTable[i] - target)
             if (error < bestError) {
                 bestError = error
-                best = k
+                bestIndex = i
             }
         }
+        val best = MIN_KELVIN + bestIndex * ESTIMATE_STEP
         return (best / 100f).roundToInt() * 100
     }
 
@@ -63,6 +71,7 @@ class WhiteBalance private constructor(
     companion object {
         const val MIN_KELVIN = 2000
         const val MAX_KELVIN = 10000
+        private const val ESTIMATE_STEP = 50
 
         private val IDENTITY = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
 

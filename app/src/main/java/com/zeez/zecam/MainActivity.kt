@@ -35,6 +35,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.zeez.zecam.camera.CameraController
 import com.zeez.zecam.camera.CameraController.Mode
+import com.zeez.zecam.camera.DeviceProfile
 import com.zeez.zecam.camera.ImageSaver
 import com.zeez.zecam.camera.Lens
 import com.zeez.zecam.camera.VideoRecorder
@@ -69,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlsPanel: ManualControlsPanel
     private lateinit var zoomControl: ZoomControl
 
+    private val profile = DeviceProfile.current
     private var mode = Mode.PHOTO
     private var cameraStarted = false
     private var cameraJob: Job? = null
@@ -155,6 +157,7 @@ class MainActivity : AppCompatActivity() {
         camera.telemetry = telemetry
         gyroStabilizer = GyroStabilizer(this)
         saver = ImageSaver(applicationContext)
+        Log.d(TAG, "Active device profile: ${profile.id} (${profile.displayName}), lenses=${camera.lenses.map { "${it.key}:${it.cameraId}/${it.physicalId}@${it.label}" }}")
         controlsPanel = ManualControlsPanel(binding) { camera.applySettings(it) }
         camera.deviceLostListener = ::onCameraLost
         camera.liveListener = { values ->
@@ -231,7 +234,7 @@ class MainActivity : AppCompatActivity() {
         binding.cameraSwitchButton.setOnClickListener { toggleFrontBack() }
 
         val prefs = getPreferences(MODE_PRIVATE)
-        rawEnabled = prefs.getBoolean(PREF_RAW, true)
+        rawEnabled = prefs.getBoolean(PREF_RAW, profile.defaultRawEnabled)
         processing = Processing.entries.getOrNull(prefs.getInt(PREF_PROCESSING, 0)) ?: Processing.NONE
         preferredDualPair = prefs.getInt(PREF_DUAL_PAIR, 0).coerceIn(0, VIDEO_MODE_MAIN_60)
         videoHdrEnabled = prefs.getBoolean(PREF_VIDEO_HDR, false)
@@ -559,7 +562,7 @@ class MainActivity : AppCompatActivity() {
     private fun onLensTap(lens: Lens) {
         if (isBusy()) return
         val zoomMode = cameraStarted && camera.zoom != null
-        if (zoomMode && !lens.front && !currentLens.front) {
+        if (zoomMode && !lens.front && !currentLens.front && lens.cameraId == currentLens.cameraId) {
             if (mode == Mode.VIDEO && framePipeline is DualZoomPipeline) {
                 // Tapped a lens outside the active dual pair (e.g. 5x while in 0.6-1x): switch pair cleanly.
                 preferredDualPair = if (lens.zoomFactor < 1f) 0 else 1
@@ -589,10 +592,9 @@ class MainActivity : AppCompatActivity() {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
         updateModeUi()
-        // MediaTek HAL aborts if a dual-lens physical session opens immediately after closing a
-        // logical photo session. Move off UW (if needed), close the photo session cleanly, and
-        // give the HAL a short rest behind the blurred transition cover before opening video.
-        if (mode == Mode.VIDEO && cameraStarted && !currentLens.front) {
+        // MediaTek dual-physical-stream devices (e.g. Xiaomi 15T Pro) need a brief rest after
+        // closing a logical photo session; lightweight direct-video devices switch immediately.
+        if (profile.dualZoomVideo && mode == Mode.VIDEO && cameraStarted && !currentLens.front) {
             showTransitionCover()
             val main = camera.mainPhysicalId
             val zoom = camera.zoom
@@ -820,11 +822,12 @@ class MainActivity : AppCompatActivity() {
         binding.rawToggle.alpha = if (processing != Processing.NONE) 0.35f else 1f
         binding.gridToggle.setText(gridMode.labelRes)
         binding.gridToggle.isSelected = gridMode != GridOverlayView.Mode.OFF
-        binding.hdrToggle.visibility = if (!video || !currentLens.front) View.VISIBLE else View.GONE
+        binding.hdrToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
         binding.hdrToggle.isSelected = if (video) videoHdrEnabled else processing != Processing.NONE
         binding.hdrToggle.setText(if (video) R.string.hdr else processing.label)
 
-        binding.fpsToggle.visibility = if (video && !currentLens.front) View.VISIBLE else View.GONE
+        binding.fpsToggle.visibility =
+            if (video && !currentLens.front && (profile.dualZoomVideo || profile.video60HdrMode)) View.VISIBLE else View.GONE
         binding.fpsToggle.setText(
             when (preferredDualPair) {
                 VIDEO_MODE_UW_MAIN -> R.string.pair_uw_main
@@ -836,7 +839,11 @@ class MainActivity : AppCompatActivity() {
         binding.eisToggle.visibility = if (video) View.VISIBLE else View.GONE
         binding.eisToggle.isSelected = camera.videoStabilizationEnabled
         binding.hlockToggle.visibility =
-            if (video && !currentLens.front && gyroStabilizer.isHorizonLockAvailable) View.VISIBLE else View.GONE
+            if (video && !currentLens.front && profile.horizonLockSupported && gyroStabilizer.isHorizonLockAvailable) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         binding.hlockToggle.isSelected = horizonLockEnabled
 
         binding.shutterButton.setBackgroundResource(
@@ -850,8 +857,9 @@ class MainActivity : AppCompatActivity() {
 
         cameraJob = lifecycleScope.launch {
             try {
-                val want60 = mode == Mode.VIDEO && !currentLens.front && preferredDualPair == VIDEO_MODE_MAIN_60
-                val wantHlock = mode == Mode.VIDEO && !currentLens.front &&
+                val want60 = profile.video60HdrMode && mode == Mode.VIDEO && !currentLens.front &&
+                    preferredDualPair == VIDEO_MODE_MAIN_60
+                val wantHlock = profile.horizonLockSupported && mode == Mode.VIDEO && !currentLens.front &&
                     horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
                 val wantSingleMain = want60 || wantHlock
                 val reqFps = if (want60) CameraController.HIGH_VIDEO_FPS else CameraController.DEFAULT_VIDEO_FPS
@@ -871,12 +879,14 @@ class MainActivity : AppCompatActivity() {
                 camera.applySettings(controlsPanel.settings)
 
                 // Back-camera video modes:
-                //  - 0.6-1x / 1-5x (HLOCK off): dual physical streams @ 1080p30 + OIS-safe rolling-shutter Gyro EIS
-                //  - HDR 60p / 1x HLOCK: single Main 1x stream @ 1080p + Hardware PREVIEW_STABILIZATION EIS + Smart HDR
+                //  - Flagship profile (Xiaomi 15T Pro): dual physical streams @ 1080p30 + HDR 60p + 1x HLOCK
+                //  - Lightweight profile (Redmi Note 14 Pro 5G / Universal): direct Camera2 + Hardware OIS/EIS
                 val stops = if (info.zoomRange != null) lensStops() else emptyList()
-                val dual = DUAL_ZOOM_ENABLED && !dualRefused && mode == Mode.VIDEO && !currentLens.front &&
-                    !wantSingleMain && !info.vendorVideo && info.videoFps == CameraController.DEFAULT_VIDEO_FPS && stops.size >= 2
-                val singleMainPipeline = wantSingleMain && mode == Mode.VIDEO && !currentLens.front && info.zoomRange != null
+                val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && mode == Mode.VIDEO &&
+                    !currentLens.front && !wantSingleMain && !info.vendorVideo &&
+                    info.videoFps == CameraController.DEFAULT_VIDEO_FPS && stops.size >= 2
+                val singleMainPipeline = profile.gpuVideoPipeline && wantSingleMain && mode == Mode.VIDEO &&
+                    !currentLens.front && info.zoomRange != null
                 val selectedPair = preferredDualPair.coerceIn(0, (stops.size - 2).coerceAtLeast(0))
                 val rawZoomRange = info.zoomRange?.let { range ->
                     when {
@@ -905,8 +915,9 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val previewSize = if (mode == Mode.VIDEO) info.videoPreviewSize else info.previewSize
-                // Back-camera zoom video goes through the GPU for dual-lens blending, Gyro EIS, and Smart HDR.
-                val usePipeline = mode == Mode.VIDEO && !currentLens.front && !info.vendorVideo && info.zoomRange != null
+                // Flagship profile routes back video through GPU; lightweight profile goes direct to TextureView + MediaRecorder.
+                val usePipeline = profile.gpuVideoPipeline && mode == Mode.VIDEO && !currentLens.front &&
+                    !info.vendorVideo && info.zoomRange != null
                 // Sensor sizes are landscape; the UI is locked to portrait. The camera rotates its
                 // own buffers for the preview, the pipeline draws an upright (portrait) one.
                 val bufferSize = if (usePipeline) android.util.Size(previewSize.height, previewSize.width) else previewSize
@@ -994,6 +1005,17 @@ class MainActivity : AppCompatActivity() {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Gagal membuka kamera", e)
+                // If an auxiliary hidden back camera ID (e.g. UW ID "2") is blocked by vendor HAL,
+                // recover cleanly back onto the primary main camera so the app never gets stuck.
+                val mainLens = camera.lenses.firstOrNull { it.key == "main" }
+                if (mainLens != null && currentLens.cameraId != mainLens.cameraId && !currentLens.front) {
+                    Log.w(TAG, "Auxiliary camera ${currentLens.cameraId} refused, falling back to main")
+                    currentLens = mainLens
+                    currentZoom = null
+                    getPreferences(MODE_PRIVATE).edit { putString(PREF_LENS, mainLens.key) }
+                    restartCamera()
+                    return@launch
+                }
                 // If hardware VHDR/AINR vendor session keys were refused, disable them and retry once
                 // with GPU Smart HDR + Temporal NR instead of blaming dual-lens.
                 if (mode == Mode.VIDEO && videoHdrEnabled && (camera.hwVhdrRequested || camera.hwAinrRequested)) {

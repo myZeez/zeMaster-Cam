@@ -35,7 +35,7 @@ data class Lens(
         private const val SAME_LENS_TOLERANCE = 0.15
 
         /** Main back lens first, then the other back lenses from widest to longest, then front. */
-        fun discover(manager: CameraManager): List<Lens> {
+        fun discover(manager: CameraManager, profile: DeviceProfile = DeviceProfile.current): List<Lens> {
             val ids = manager.cameraIdList
             val backId = ids.firstOrNull { facing(manager, it) == CameraMetadata.LENS_FACING_BACK }
             val frontId = ids.firstOrNull { facing(manager, it) == CameraMetadata.LENS_FACING_FRONT }
@@ -52,11 +52,33 @@ data class Lens(
                         (back.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0))
                     if (logical) {
                         back.physicalCameraIds.forEach { physicalId ->
-                            val focal = equivalentFocal(manager.getCameraCharacteristics(physicalId))
+                            val chars = manager.getCameraCharacteristics(physicalId)
+                            val activeW = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width() ?: 0
+                            if (profile.minAuxSensorWidth > 0 && activeW < profile.minAuxSensorWidth) return@forEach
+                            val focal = equivalentFocal(chars)
                             val factor = focal / mainFocal
                             if (abs(factor - 1) > SAME_LENS_TOLERANCE) {
                                 lenses += Lens("back_$physicalId", backId, physicalId, false, factor.toFloat(), focal.roundToInt())
                             }
+                        }
+                    }
+                }
+                // On phones where Ultra-Wide / Tele are separate camera IDs (not logical children),
+                // probe both remaining public back IDs and profile-configured hidden IDs (e.g. UW "2").
+                if (lenses.count { !it.front } == 1) {
+                    val candidates = (ids.filter { it != backId && it != frontId } + profile.extraBackCameraIds).distinct()
+                    for (candId in candidates) {
+                        val chars = runCatching { manager.getCameraCharacteristics(candId) }.getOrNull() ?: continue
+                        if (chars.get(CameraCharacteristics.LENS_FACING) != CameraMetadata.LENS_FACING_BACK) continue
+                        val activeW = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width() ?: 0
+                        if (profile.minAuxSensorWidth > 0 && activeW < profile.minAuxSensorWidth) continue
+                        val focal = equivalentFocal(chars)
+                        if (focal <= 0.0 || mainFocal <= 0.0) continue
+                        val factor = focal / mainFocal
+                        if (abs(factor - 1) > SAME_LENS_TOLERANCE &&
+                            lenses.none { !it.front && abs(it.zoomFactor - factor) < SAME_LENS_TOLERANCE }
+                        ) {
+                            lenses += Lens("cam_$candId", candId, null, false, factor.toFloat(), focal.roundToInt())
                         }
                     }
                 }

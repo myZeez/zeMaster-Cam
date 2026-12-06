@@ -113,7 +113,7 @@ class ZoomControl(
         range = zoomRange
         zoom = currentZoom ?: 1f
         presets = if (zoomRange != null && !lens.front) {
-            lenses.filter { !it.front }
+            lenses.filter { !it.front && it.cameraId == lens.cameraId }
                 .map { it to presetFor(it) }
                 // e.g. UW at 60 fps, where the usable range starts at 1x: that button switches nothing.
                 .filter { it.second >= zoomRange.lower * PRESET_TOLERANCE && it.second <= zoomRange.upper }
@@ -245,19 +245,28 @@ class ZoomControl(
         }
         val active = if (presets.isEmpty()) currentLens else lensFor(zoom)
         val presetLenses = presets.map { it.first }.toSet()
+        // For a standalone auxiliary camera (e.g. UW ID "2" whose own zoom range starts at 1.0),
+        // scale the displayed label by its optical factor so 1.0x on UW reads as 0.7x, not 1x.
+        val displayScale = if (currentLens.physicalId == null && currentLens.zoomFactor < 0.95f && (range?.lower ?: 1f) >= 0.99f) {
+            currentLens.zoomFactor
+        } else {
+            1f
+        }
         var visibleCount = 0
         for (i in 0 until row.childCount) {
             val button = row.getChildAt(i) as TextView
             val lens = button.tag as Lens
-            // In zoom mode only show lenses inside the active zoom range (e.g. 0.6x & 1x for 0.6-1x).
-            val visible = presets.isEmpty() || lens in presetLenses
+            // Separate back camera IDs (e.g. UW ID "2" on Redmi Note 14 Pro 5G) stay visible so
+            // tapping them switches cameras; logical-camera lenses filter to the active zoom range.
+            val separateCamera = !lens.front && lens.cameraId != currentLens.cameraId
+            val visible = presets.isEmpty() || separateCamera || lens in presetLenses
             button.visibility = if (visible) View.VISIBLE else View.GONE
             if (!visible) continue
             visibleCount++
             val selected = lens == active
             button.isSelected = selected
             // The active preset button shows the live zoom, the rest their own label.
-            button.text = if (selected && presets.isNotEmpty()) format(zoom) else lens.label
+            button.text = if (selected && presets.isNotEmpty()) format(zoom * displayScale) else lens.label
         }
         row.visibility = if (visibleCount > 0) View.VISIBLE else View.GONE
     }

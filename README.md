@@ -5,7 +5,7 @@
 <h1 align="center">zeMaster Cam</h1>
 
 <p align="center">
-  <strong>Aplikasi Kamera Pro Android berbasis Camera2 API + OpenGL ES 3.0 + OpenCV</strong><br/>
+  <strong>Aplikasi Kamera Pro Android berbasis Camera2 API + OpenGL ES 3.0 + OpenCV + LiteRT NPU</strong><br/>
   Dirancang dengan profil hardware otomatis (`DeviceProfile`) untuk <strong>Xiaomi 15T Pro (Dimensity 9400+)</strong> &amp; <strong>Redmi Note 14 Pro 5G (Dimensity 7300-Ultra)</strong>, serta terbuka sebagai <strong>referensi pengembangan kamera Android universal</strong>.
 </p>
 
@@ -22,6 +22,10 @@ Proyek ini dibuat untuk mengatasi keterbatasan kamera bawaan dan kamera pihak ke
 ## Fitur Utama
 
 ### Mode Foto
+- **Dimensity 9400+ NPU AI Zoom & Photo Quality Engine (`NpuPhotoEnhancer`, toggle `AI`):**
+  - Menjalankan **Real-ESRGAN-General-x4v3 W8A8** (`real_esrgan_general_x4v3_w8a8.tflite`, 76/76 op 100% terdelegasi dalam 1 partisi pada **MediaTek APU 890 NPU `NNAPI:mtk-neuron_shim`**, cached load ~185 ms) dengan fallback otomatis ke `mtk-mdla_shim` → `GPU Delegate` → `CPU XNNPACK` untuk kompatibilitas universal.
+  - **Sensor-Crop AI Zoom (`35mm / 1.5×`, `50mm / 2.2×`, `70mm / 3×`, `6×–20×`):** Pemrosesan *tiled* `4×` ber-overlap Hann-cosine bebas *seam* dengan fusi luminansi terbatasi *anti-ringing* agar hasil crop digital tidak pecah, tidak ber-halo, dan tetap akurat dengan LUT Fuji/Leica.
+  - **Perbaikan Cacat Foto & Noise ISO-Adaptif:** Hardware ISP `xiaomi.depurple.enabled` + `xiaomi.insensorzoom.disable=0`, pembersih *purple fringe* optik, bilateral denoise chroma setengah resolusi, edge-gated luma denoise adaptif ISO, serta *micro-clarity* seimbang.
 - **Full-Sensor Capture (JPEG + RAW DNG):** Resolusi penuh sensor (`4096×3072` pada Xiaomi 15T Pro) lengkap dengan *lens shading map* agar file DNG tidak vignetting, plus penyalinan EXIF penuh.
 - **Kontrol Manual Pro:** ISO, Shutter Speed, Exposure Compensation (EV), White Balance (Kelvin dengan matriks kalibrasi warna), Manual Focus (Diopter), Noise Reduction (Auto/Off/Fast/HQ adaptif terhadap ISO), dan Sharpening/Edge Mode.
 - **Bracketed HDR & HDR+ Anti-Ghosting (Multi-Resolusi Cepat ~1.9 detik + Background Merge):**
@@ -41,9 +45,11 @@ Proyek ini dibuat untuk mengatasi keterbatasan kamera bawaan dan kamera pihak ke
   - **Log-Space Local Tone Mapping (`localSmartHdr`):** Menggunakan *local illumination map* 4-pass (`64×112`) dan interpolasi gain di ruang EV stop (`shadowStops → midStops → hiStops`) agar bayangan terangkat bersih sementara langit & matahari tetap terkompresi natural.
   - **Variance-Clamped Temporal + Bilateral NR:** Mereduksi noise warna di shadow tanpa *ghosting* pada objek bergerak.
   - **Hardware Face Detection Relighting:** Menggunakan `STATISTICS_FACE_DETECT_MODE` dari ISP untuk memberi *fill light* lembut dan menjaga warna kulit natural pada subjek manusia.
+- **Real-Time Balanced Video Denoise & Detail Reconstruction (toggle `AI`):**
+  - Shader 5-tap *Noise-Gated RCAS* + *edge-preserving shadow chroma/luma denoise* yang berjalan langsung di pass blit (biaya < 0.35 ms, terkunci 30/60fps) di mode **SDR maupun HDR** — otomatis mengkompensasi kelembutan saat *digital crop* (`1.5×–4.5×` & `6×–10×`) sambil menjaga area flat/shadow bebas noise dan batas *overshoot* ketat agar detail selalu **seimbang** (tidak *over-detail* dan tidak *minim detail*).
 - **360° Horizon Lock Khusus Lensa `1×` (`HLOCK`):**
-  - Otomatis mengunci ke jalur *single-stream* `1×` dengan **Hardware `PREVIEW_STABILIZATION` EIS** (bebas efek *jelly*) dipadukan dengan **Complementary Filter Gyro 200 Hz + Gravity** yang mengunci garis horizon tetap rata meski HP dimiringkan atau diputar 360° penuh tanpa sudut hitam.
-- **OIS-Safe Band-Pass Gyro EIS + Rolling-Shutter Dewarp** untuk mode dual-lens `0.6–1×` dan `1–5×`.
+  - Otomatis mengunci ke jalur *single-stream* `1×` dengan **Hardware `PREVIEW_STABILIZATION` EIS** (OIS otomatis dimatikan saat EIS aktif mengikuti arsitektur kamera bawaan Xiaomi agar OIS tidak melawan EIS) dipadukan dengan **3D Quaternion Gyro + Gravity** untuk mengunci horizon 360° tanpa sudut hitam.
+- **400 Hz 3D Unit Quaternion SLERP + Per-Scanline Perspective Homography EIS (`GyroStabilizer`):** Stabilisasi kalibrasi optik real-time (0 ms GPU readback) untuk mode dual-lens `0.6–10×` 30fps.
 
 ### Antarmuka (UI)
 - **Header Minimalis:** Hanya tombol cepat (`RAW` / Mode Video · `EIS` · `HLOCK` di kiri; `GRID` · `HDR` di kanan).
@@ -81,6 +87,7 @@ Proyek ini dibuat untuk mengatasi keterbatasan kamera bawaan dan kamera pihak ke
 | File | Peran |
 |---|---|
 | `app/src/main/java/com/zeez/zecam/MainActivity.kt` | Orkestrasi UI, lifecycle kamera, pemilihan mode (`0.6–1×`, `1–5×`, `HDR 60p`, `HLOCK`), foto HDR/MFNR, dan galeri |
+| `app/src/main/java/com/zeez/zecam/ai/NpuPhotoEnhancer.kt` | Mesin AI Zoom & peningkatan kualitas foto berbasis LiteRT (`Real-ESRGAN-General-x4v3 W8A8`) pada NPU MediaTek Dimensity 9400+ (`mtk-neuron_shim`), depurple optik, & denoise adaptif ISO |
 | `app/src/main/java/com/zeez/zecam/camera/DeviceProfile.kt` | Deteksi profil perangkat otomatis (`XIAOMI_15T_PRO`, `REDMI_NOTE_14_PRO_5G`, `UNIVERSAL`) sehingga 1 APK berjalan optimal di tiap chipset |
 | `app/src/main/java/com/zeez/zecam/camera/CameraController.kt` | Abstraksi Camera2 (logical, physical, dual-physical, single-stream 60fps, MediaTek HFPS 60fps & Hardware ISP 3DNR), kontrol manual, face detection, dan ETTR offset |
 | `app/src/main/java/com/zeez/zecam/camera/Lens.kt` | Penemuan lensa otomatis dari `physicalCameraIds` dan penghitungan focal length ekuivalen 35 mm |

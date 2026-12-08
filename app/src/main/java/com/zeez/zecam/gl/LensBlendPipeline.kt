@@ -173,6 +173,11 @@ class LensBlendPipeline(
     private var uRollRotLoc = -1
     private var uRollScaleLoc = -1
     private var uRollAspectLoc = -1
+    private var uAiOnLoc = -1
+    private var uNoiseFloorLoc = -1
+    private var uTexelLoc = -1
+    @Volatile
+    private var aiEnhanceEnabled = true
 
     private val sensorMat3 = toSensorMat3(sensorOrientation)
     private val renderLayers = Layers()
@@ -232,6 +237,9 @@ class LensBlendPipeline(
         uRollRotLoc = GLES30.glGetUniformLocation(compositeProgram, "uRollRot")
         uRollScaleLoc = GLES30.glGetUniformLocation(compositeProgram, "uRollScale")
         uRollAspectLoc = GLES30.glGetUniformLocation(compositeProgram, "uRollAspect")
+        uAiOnLoc = GLES30.glGetUniformLocation(compositeProgram, "uAiOn")
+        uNoiseFloorLoc = GLES30.glGetUniformLocation(compositeProgram, "uNoiseFloor")
+        uTexelLoc = GLES30.glGetUniformLocation(compositeProgram, "uTexel")
 
         oesTexture = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture)
@@ -268,6 +276,11 @@ class LensBlendPipeline(
             smoothEvPull = 0f
             onHdrEvRequest?.invoke(0f)
         }
+    }
+
+    /** Toggles real-time balanced video denoise & detail enhancement. */
+    fun setAiEnhanceEnabled(enabled: Boolean) {
+        aiEnhanceEnabled = enabled
     }
 
     /** From the capture results: which lens took the frame at [timestampNs], at what zoom. */
@@ -806,6 +819,17 @@ class LensBlendPipeline(
         GLES30.glUniform2f(uRollRotLoc, eisSample[4], eisSample[5])
         GLES30.glUniform1f(uRollScaleLoc, if (size != SMALL) eisSample[8] else 1f)
         GLES30.glUniform1f(uRollAspectLoc, uprightAspect)
+        if (uAiOnLoc >= 0) {
+            GLES30.glUniform1i(uAiOnLoc, if (aiEnhanceEnabled && size != SMALL) 1 else 0)
+            val iso = (telemetry?.iso ?: 150).toFloat()
+            val isoNorm = ((iso - 80f) / 1600f).coerceIn(0f, 1f)
+            GLES30.glUniform1f(uNoiseFloorLoc, 0.008f + isoNorm * 0.036f)
+            GLES30.glUniform2f(
+                uTexelLoc,
+                1f / uprightSize.width.coerceAtLeast(1),
+                1f / uprightSize.height.coerceAtLeast(1),
+            )
+        }
         GlQuad.draw(aPosLoc)
     }
 
@@ -916,7 +940,47 @@ uniform float uHiCompress;
 uniform vec2 uRollRot;
 uniform float uRollScale;
 uniform float uRollAspect;
+uniform int uAiOn;
+uniform float uNoiseFloor;
+uniform vec2 uTexel;
 out vec4 color;
+
+vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w) {
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    float yC = dot(c, LW);
+    float yN = dot(n, LW);
+    float yS = dot(s, LW);
+    float yE = dot(e, LW);
+    float yW = dot(w, LW);
+    float yMin = min(yC, min(min(yN, yS), min(yE, yW)));
+    float yMax = max(yC, max(max(yN, yS), max(yE, yW)));
+    float localRange = yMax - yMin;
+    float yAvg = (yN + yS + yE + yW) * 0.25;
+    float isoNorm = clamp((uNoiseFloor - 0.008) / 0.036, 0.0, 1.0);
+    float darkMask = 1.0 - smoothstep(0.07, 0.50, yC);
+    float nf = max(uNoiseFloor, 0.006);
+    float invSigC = 1.0 / (nf * mix(2.6, 5.2, darkMask) + 0.008);
+    float wN = 1.0 / (1.0 + abs(yN - yC) * invSigC);
+    float wS = 1.0 / (1.0 + abs(yS - yC) * invSigC);
+    float wE = 1.0 / (1.0 + abs(yE - yC) * invSigC);
+    float wW = 1.0 / (1.0 + abs(yW - yC) * invSigC);
+    float wSum = 1.0 + wN + wS + wE + wW;
+    vec3 cChroma = c - vec3(yC);
+    vec3 avgChroma = (cChroma
+        + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
+        + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
+    float chromaNr = clamp(0.18 + darkMask * 0.34 + isoNorm * 0.28, 0.18, 0.68);
+    vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
+    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * 2.4, localRange);
+    float lumaNr = grainGate * clamp(0.12 + darkMask * 0.28 + isoNorm * 0.32, 0.0, 0.58);
+    float cleanY = mix(yC, yAvg, lumaNr);
+    float detailAmt = 0.24 * (1.0 - isoNorm * 0.32);
+    float edgeMask = smoothstep(nf * 1.15, nf * 3.8, localRange);
+    float lumaMask = smoothstep(0.04, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
+    float haloDamp = 1.0 / (1.0 + localRange * 4.2);
+    float deltaY = clamp((cleanY - yAvg) * detailAmt * edgeMask * lumaMask * haloDamp * 2.2, -0.055, 0.055);
+    return clamp(vec3(clamp(cleanY + deltaY, 0.0, 1.0)) + cleanChroma, 0.0, 1.0);
+}
 
 vec3 localSmartHdr(vec3 c, float envLuma) {
     vec3 lin = c * c;
@@ -964,6 +1028,13 @@ void main() {
         rgb = texture(uStill, stillUv).rgb;
     } else {
         rgb = min(texture(uCur, curUv).rgb * uGain, vec3(1.0));
+        if (uAiOn != 0 && uMix >= 0.999) {
+            vec3 n = min(texture(uCur, clamp(curUv + vec2(0.0, uTexel.y), 0.0, 1.0)).rgb * uGain, vec3(1.0));
+            vec3 s = min(texture(uCur, clamp(curUv - vec2(0.0, uTexel.y), 0.0, 1.0)).rgb * uGain, vec3(1.0));
+            vec3 e = min(texture(uCur, clamp(curUv + vec2(uTexel.x, 0.0), 0.0, 1.0)).rgb * uGain, vec3(1.0));
+            vec3 w = min(texture(uCur, clamp(curUv - vec2(uTexel.x, 0.0), 0.0, 1.0)).rgb * uGain, vec3(1.0));
+            rgb = balancedVideoEnhance(rgb, n, s, e, w);
+        }
         if (uMix < 1.0) {
             vec2 holdUv = 0.5 + (uv - uHoldShift - 0.5) * uHoldK * uHoldCenterScale + uHoldCenter;
             vec2 d = min(holdUv, 1.0 - holdUv);

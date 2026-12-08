@@ -171,6 +171,10 @@ class DualZoomPipeline(
     private var blitUEisMatEndLoc = -1
     private var blitUEisFocalLoc = -1
     private var blitUEisScaleLoc = -1
+    private var blitUAiOnLoc = -1
+    private var blitUDigitalCropLoc = -1
+    private var blitUNoiseFloorLoc = -1
+    private var blitUTexelLoc = -1
     private val eisMatStart = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
     private val eisMatEnd = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
     private val eisParams = floatArrayOf(1f, 1.1694f, 0.6578f) // [cropScale, focalU, focalV]
@@ -209,6 +213,11 @@ class DualZoomPipeline(
 
     @Volatile
     private var hdrNrEnabled = false
+
+    @Volatile
+    private var aiEnhanceEnabled = true
+
+    private var lastDigitalCrop = 1f
 
     @Volatile
     private var displayZoom: Float? = null
@@ -342,6 +351,10 @@ class DualZoomPipeline(
         blitUEisMatEndLoc = GLES30.glGetUniformLocation(blitProgram, "uEisMatEnd")
         blitUEisFocalLoc = GLES30.glGetUniformLocation(blitProgram, "uEisFocal")
         blitUEisScaleLoc = GLES30.glGetUniformLocation(blitProgram, "uEisScale")
+        blitUAiOnLoc = GLES30.glGetUniformLocation(blitProgram, "uAiOn")
+        blitUDigitalCropLoc = GLES30.glGetUniformLocation(blitProgram, "uDigitalCrop")
+        blitUNoiseFloorLoc = GLES30.glGetUniformLocation(blitProgram, "uNoiseFloor")
+        blitUTexelLoc = GLES30.glGetUniformLocation(blitProgram, "uTexel")
 
         if (isDual) compTarget.allocate(uprightOutputSize)
         if (!directOesMode) tnrTargets.forEach { it.allocate(uprightOutputSize) }
@@ -390,6 +403,11 @@ class DualZoomPipeline(
             onHdrEvRequest?.invoke(0f)
         }
         handler.post { tnrHasPrev = false }
+    }
+
+    /** Enables or disables real-time balanced video denoise & crop-adaptive detail (RCAS). */
+    fun setAiEnhanceEnabled(enabled: Boolean) {
+        aiEnhanceEnabled = enabled
     }
 
     /**
@@ -727,14 +745,24 @@ class DualZoomPipeline(
             it.activeLens = if (!isDual) "${stops[0]}x" else if (params.teleMix >= 0.5f) "${stops[rPair + 1]}x" else "${stops[rPair]}x"
         }
 
+        val activeStop = if (!isDual) {
+            stops[0]
+        } else if (params.teleMix >= 0.5f) {
+            stops[rPair + 1]
+        } else {
+            stops[rPair]
+        }
+        lastDigitalCrop = (zoom / activeStop.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
+
         val usePost = hdrNrEnabled
+        val useAi = aiEnhanceEnabled
         val encoder = encoderEgl
         val shouldEncode = encoder != null && if (isDual) {
             lastEncodedNs == 0L || outNs >= lastEncodedNs + encodeIntervalNs - encodeSlackNs
         } else {
             fromCamera
         }
-        val needBlit = usePost || eisActive || !isDual
+        val needBlit = usePost || useAi || eisActive || !isDual
 
         var outputTex = 0
         if (needBlit) {
@@ -937,6 +965,18 @@ class DualZoomPipeline(
         GLES30.glUniformMatrix3fv(blitUEisMatEndLoc, 1, false, eisMatEnd, 0)
         GLES30.glUniform2f(blitUEisFocalLoc, eisParams[1], eisParams[2])
         GLES30.glUniform1f(blitUEisScaleLoc, eisParams[0])
+        if (blitUAiOnLoc >= 0) {
+            GLES30.glUniform1i(blitUAiOnLoc, if (aiEnhanceEnabled) 1 else 0)
+            GLES30.glUniform1f(blitUDigitalCropLoc, lastDigitalCrop)
+            val iso = (telemetry?.iso ?: 150).toFloat()
+            val isoNorm = ((iso - 80f) / 1600f).coerceIn(0f, 1f)
+            GLES30.glUniform1f(blitUNoiseFloorLoc, 0.008f + isoNorm * 0.036f)
+            GLES30.glUniform2f(
+                blitUTexelLoc,
+                1f / uprightOutputSize.width.coerceAtLeast(1),
+                1f / uprightOutputSize.height.coerceAtLeast(1),
+            )
+        }
         GlQuad.draw(blitAPosLoc)
     }
 
@@ -1650,7 +1690,62 @@ uniform mat3 uEisMatStart;
 uniform mat3 uEisMatEnd;
 uniform vec2 uEisFocal;
 uniform float uEisScale;
+uniform int uAiOn;
+uniform float uDigitalCrop;
+uniform float uNoiseFloor;
+uniform vec2 uTexel;
 out vec4 color;
+
+vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w) {
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    float yC = dot(c, LW);
+    float yN = dot(n, LW);
+    float yS = dot(s, LW);
+    float yE = dot(e, LW);
+    float yW = dot(w, LW);
+
+    float yMin = min(yC, min(min(yN, yS), min(yE, yW)));
+    float yMax = max(yC, max(max(yN, yS), max(yE, yW)));
+    float localRange = yMax - yMin;
+    float yAvg = (yN + yS + yE + yW) * 0.25;
+
+    // 1. Edge-preserving chroma & noise-floor gated luma denoise (active in both SDR and HDR).
+    float isoNorm = clamp((uNoiseFloor - 0.008) / 0.036, 0.0, 1.0);
+    float darkMask = 1.0 - smoothstep(0.07, 0.50, yC);
+    float nf = max(uNoiseFloor, 0.006);
+    float invSigC = 1.0 / (nf * mix(2.6, 5.2, darkMask) + 0.008);
+    float wN = 1.0 / (1.0 + abs(yN - yC) * invSigC);
+    float wS = 1.0 / (1.0 + abs(yS - yC) * invSigC);
+    float wE = 1.0 / (1.0 + abs(yE - yC) * invSigC);
+    float wW = 1.0 / (1.0 + abs(yW - yC) * invSigC);
+    float wSum = 1.0 + wN + wS + wE + wW;
+
+    vec3 cChroma = c - vec3(yC);
+    vec3 avgChroma = (cChroma
+        + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
+        + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
+    float chromaNr = clamp(0.18 + darkMask * 0.34 + isoNorm * 0.28, 0.18, 0.68);
+    vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
+
+    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * 2.4, localRange);
+    float lumaNr = grainGate * clamp(0.12 + darkMask * 0.28 + isoNorm * 0.32, 0.0, 0.58);
+    float cleanY = mix(yC, yAvg, lumaNr);
+
+    // 2. Balanced Contrast-Adaptive Detail (Noise-Gated RCAS):
+    //    Gentle micro-clarity at native optical zoom; smoothly compensates digital crop softness
+    //    while coring noise, protecting shadows/highlights, and damping high-contrast halo ringing.
+    float cropT = clamp((uDigitalCrop - 1.0) / 2.6, 0.0, 1.0);
+    float detailAmt = mix(0.16, 0.56, cropT) * (1.0 - isoNorm * 0.32);
+    float edgeMask = smoothstep(nf * 1.15, nf * 3.8, localRange);
+    float lumaMask = smoothstep(0.04, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
+    float haloDamp = 1.0 / (1.0 + localRange * 4.2);
+    float highPass = cleanY - yAvg;
+    float maxBoost = mix(0.042, 0.088, cropT);
+    float deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.2, -maxBoost, maxBoost);
+
+    float outY = clamp(cleanY + deltaY, 0.0, 1.0);
+    return clamp(vec3(outY) + cleanChroma, 0.0, 1.0);
+}
 
 vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
     // Work in linear light (~gamma 2.0) so lifting shadows preserves true hue & white balance.
@@ -1728,6 +1823,13 @@ void main() {
     }
     suv = clamp(suv, 0.0, 1.0);
     vec3 c = texture(uTex, suv).rgb;
+    if (uAiOn != 0) {
+        vec3 n = texture(uTex, clamp(suv + vec2(0.0, uTexel.y), 0.0, 1.0)).rgb;
+        vec3 s = texture(uTex, clamp(suv - vec2(0.0, uTexel.y), 0.0, 1.0)).rgb;
+        vec3 e = texture(uTex, clamp(suv + vec2(uTexel.x, 0.0), 0.0, 1.0)).rgb;
+        vec3 w = texture(uTex, clamp(suv - vec2(uTexel.x, 0.0), 0.0, 1.0)).rgb;
+        c = balancedVideoEnhance(c, n, s, e, w);
+    }
     if (uHdrOn != 0) {
         float env = texture(uIllum, suv).r;
         c = localSmartHdr(c, env, suv);
@@ -1761,7 +1863,58 @@ uniform highp mat3 uEisMatStart;
 uniform highp mat3 uEisMatEnd;
 uniform highp vec2 uEisFocal;
 uniform highp float uEisScale;
+uniform int uAiOn;
+uniform float uDigitalCrop;
+uniform float uNoiseFloor;
+uniform highp vec2 uTexel;
 out vec4 color;
+
+vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w) {
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    float yC = dot(c, LW);
+    float yN = dot(n, LW);
+    float yS = dot(s, LW);
+    float yE = dot(e, LW);
+    float yW = dot(w, LW);
+
+    float yMin = min(yC, min(min(yN, yS), min(yE, yW)));
+    float yMax = max(yC, max(max(yN, yS), max(yE, yW)));
+    float localRange = yMax - yMin;
+    float yAvg = (yN + yS + yE + yW) * 0.25;
+
+    float isoNorm = clamp((uNoiseFloor - 0.008) / 0.036, 0.0, 1.0);
+    float darkMask = 1.0 - smoothstep(0.07, 0.50, yC);
+    float nf = max(uNoiseFloor, 0.006);
+    float invSigC = 1.0 / (nf * mix(2.6, 5.2, darkMask) + 0.008);
+    float wN = 1.0 / (1.0 + abs(yN - yC) * invSigC);
+    float wS = 1.0 / (1.0 + abs(yS - yC) * invSigC);
+    float wE = 1.0 / (1.0 + abs(yE - yC) * invSigC);
+    float wW = 1.0 / (1.0 + abs(yW - yC) * invSigC);
+    float wSum = 1.0 + wN + wS + wE + wW;
+
+    vec3 cChroma = c - vec3(yC);
+    vec3 avgChroma = (cChroma
+        + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
+        + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
+    float chromaNr = clamp(0.18 + darkMask * 0.34 + isoNorm * 0.28, 0.18, 0.68);
+    vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
+
+    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * 2.4, localRange);
+    float lumaNr = grainGate * clamp(0.12 + darkMask * 0.28 + isoNorm * 0.32, 0.0, 0.58);
+    float cleanY = mix(yC, yAvg, lumaNr);
+
+    float cropT = clamp((uDigitalCrop - 1.0) / 2.6, 0.0, 1.0);
+    float detailAmt = mix(0.16, 0.56, cropT) * (1.0 - isoNorm * 0.32);
+    float edgeMask = smoothstep(nf * 1.15, nf * 3.8, localRange);
+    float lumaMask = smoothstep(0.04, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
+    float haloDamp = 1.0 / (1.0 + localRange * 4.2);
+    float highPass = cleanY - yAvg;
+    float maxBoost = mix(0.042, 0.088, cropT);
+    float deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.2, -maxBoost, maxBoost);
+
+    float outY = clamp(cleanY + deltaY, 0.0, 1.0);
+    return clamp(vec3(outY) + cleanChroma, 0.0, 1.0);
+}
 
 vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
     vec3 lin = c * c;
@@ -1823,6 +1976,13 @@ void main() {
     suv = clamp(suv, 0.0, 1.0);
     highp vec2 oesUv = (uTexMatrix * vec4(suv, 0.0, 1.0)).xy;
     vec3 c = texture(uTex, oesUv).rgb;
+    if (uAiOn != 0) {
+        highp vec2 uvN = (uTexMatrix * vec4(clamp(suv + vec2(0.0, uTexel.y), 0.0, 1.0), 0.0, 1.0)).xy;
+        highp vec2 uvS = (uTexMatrix * vec4(clamp(suv - vec2(0.0, uTexel.y), 0.0, 1.0), 0.0, 1.0)).xy;
+        highp vec2 uvE = (uTexMatrix * vec4(clamp(suv + vec2(uTexel.x, 0.0), 0.0, 1.0), 0.0, 1.0)).xy;
+        highp vec2 uvW = (uTexMatrix * vec4(clamp(suv - vec2(uTexel.x, 0.0), 0.0, 1.0), 0.0, 1.0)).xy;
+        c = balancedVideoEnhance(c, texture(uTex, uvN).rgb, texture(uTex, uvS).rgb, texture(uTex, uvE).rgb, texture(uTex, uvW).rgb);
+    }
     if (uHdrOn != 0) {
         float env = texture(uIllum, suv).r;
         c = localSmartHdr(c, env, suv);

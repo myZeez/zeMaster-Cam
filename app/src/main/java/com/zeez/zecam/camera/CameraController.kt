@@ -133,6 +133,10 @@ class CameraController(context: Context) {
     /** Hardware Video HDR (VHDR) + NPU Video AINR on/off; takes effect at the next [select]. */
     var videoHdrEnabled = false
 
+    /** AI Enhance (hardware depurple / in-sensor zoom photo hints); safe per-request still keys. */
+    @Volatile
+    var aiEnhanceEnabled = true
+
     /** Set true if the HAL refuses hardware VHDR/AINR vendor session keys so we fall back to GPU HDR. */
     var hwVideoHdrRefused = false
 
@@ -174,6 +178,8 @@ class CameraController(context: Context) {
     private var vendorKeys: List<VendorKey> = emptyList()
     // MediaTek hardware ISP 3D Temporal Noise Reduction (per-request key, zero GPU cost).
     private var mtk3dnrKey: VendorKey? = null
+    // Safe per-request Xiaomi photo ISP quality hints (hardware depurple + 50MP in-sensor zoom).
+    private var photoIspKeys: List<VendorKey> = emptyList()
 
     private class VendorKey(val name: String, val apply: (CaptureRequest.Builder) -> Unit)
 
@@ -281,6 +287,14 @@ class CameraController(context: Context) {
         vendorKeys = vendorEis
         val mtk3dnrModes = charIntArray(chars, VENDOR_AVAILABLE_3DNR_MODES)
         mtk3dnrKey = if (mtk3dnrModes != null && 1 in mtk3dnrModes) intKey(chars, VENDOR_3DNR_MODE, 1) else null
+        photoIspKeys = if (!video) {
+            listOfNotNull(
+                byteKey(chars, VENDOR_XIAOMI_DEPURPLE, 1),
+                intKey(chars, VENDOR_XIAOMI_INSENSORZOOM_DISABLE, 0),
+            )
+        } else {
+            emptyList()
+        }
         vhdrResultKey = findResultIntKey(chars, VENDOR_VHDR_RESULT)
         lastLoggedVhdrResult = -1
         telemetry?.apply {
@@ -463,10 +477,18 @@ class CameraController(context: Context) {
         return (sessionKeys + chars.availableCaptureRequestKeys).firstOrNull { it.name == name }
     }
 
-    // Vendor tags have no public type; MediaTek's are int32 arrays.
+    // Vendor tags have no public type; MediaTek's are int32 arrays, Xiaomi photo toggles are byte arrays.
     @Suppress("UNCHECKED_CAST")
     private fun intKey(chars: CameraCharacteristics, name: String, value: Int): VendorKey? =
-        (findKey(chars, name) as CaptureRequest.Key<IntArray>?)?.let { key -> VendorKey(name) { it.set(key, intArrayOf(value)) } }
+        (findKey(chars, name) as CaptureRequest.Key<IntArray>?)?.let { key ->
+            VendorKey(name) { b -> runCatching { b.set(key, intArrayOf(value)) } }
+        }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun byteKey(chars: CameraCharacteristics, name: String, value: Byte): VendorKey? =
+        (findKey(chars, name) as CaptureRequest.Key<ByteArray>?)?.let { key ->
+            VendorKey(name) { b -> runCatching { b.set(key, byteArrayOf(value)) } }
+        }
 
     /**
      * Every value the HAL treats as a session key, for video. They go into the session parameters
@@ -1103,6 +1125,9 @@ class CameraController(context: Context) {
         ).apply {
             set(CaptureRequest.JPEG_ORIENTATION, orientation)
             set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            if (aiEnhanceEnabled && raw == null) {
+                photoIspKeys.forEach { it.apply(this) }
+            }
             if (raw != null) {
                 addTarget(raw.surface)
                 // Lets DngCreator embed the lens-shading gain map, otherwise the DNG vignettes.
@@ -1370,6 +1395,8 @@ class CameraController(context: Context) {
         private const val VENDOR_HDR_VIDEO_ON = 3
         private const val VENDOR_AVAILABLE_VIDEO_AINR_MODES = "com.mediatek.videoainrfeature.videoAinrAvailableModes"
         private const val VENDOR_VIDEO_AINR_MODES = "com.mediatek.videoainrfeature.videoAinrModes"
+        private const val VENDOR_XIAOMI_DEPURPLE = "xiaomi.depurple.enabled"
+        private const val VENDOR_XIAOMI_INSENSORZOOM_DISABLE = "xiaomi.insensorzoom.disable"
         private val IDENTITY_TRANSFORM = ColorSpaceTransform(
             intArrayOf(1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1)
         )

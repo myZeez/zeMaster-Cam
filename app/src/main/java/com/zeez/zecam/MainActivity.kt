@@ -9,6 +9,7 @@ import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureResult
 import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Build
@@ -34,6 +35,7 @@ import androidx.core.view.updateLayoutParams
 import androidx.core.view.updatePadding
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import com.zeez.zecam.ai.NpuPhotoEnhancer
 import com.zeez.zecam.camera.CameraController
 import com.zeez.zecam.camera.CameraController.Mode
 import com.zeez.zecam.camera.DeviceProfile
@@ -96,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     private var preferredDualPair = 0
     private var videoHdrEnabled = false
     private var horizonLockEnabled = false
+    private var aiEnhanceEnabled = true
     private var baseVideoZoomRange: android.util.Range<Float>? = null
     private var awaitingFirstFrame = false
     private var previewBufferSize: android.util.Size? = null
@@ -266,6 +269,7 @@ class MainActivity : AppCompatActivity() {
         preferredDualPair = prefs.getInt(PREF_DUAL_PAIR, 0).coerceIn(0, VIDEO_MODE_MAIN_60)
         videoHdrEnabled = prefs.getBoolean(PREF_VIDEO_HDR, false)
         horizonLockEnabled = prefs.getBoolean(PREF_HLOCK, false)
+        aiEnhanceEnabled = prefs.getBoolean(PREF_AI_ENHANCE, true)
         gridMode = GridOverlayView.Mode.entries.getOrNull(prefs.getInt(PREF_GRID, 0)) ?: GridOverlayView.Mode.OFF
         binding.gridOverlay.mode = gridMode
         photoFilter = PhotoFilter.fromPrefKey(prefs.getString(PREF_PHOTO_FILTER, null))
@@ -300,8 +304,10 @@ class MainActivity : AppCompatActivity() {
         }
         lifecycleScope.launch(Dispatchers.Default) {
             PhotoFilterLut.warmPack(photoFilter.pack ?: PhotoFilter.Pack.CUSTOM)
+            if (aiEnhanceEnabled) NpuPhotoEnhancer.warmUp(applicationContext)
         }
         camera.videoHdrEnabled = videoHdrEnabled
+        camera.aiEnhanceEnabled = aiEnhanceEnabled
         camera.videoStabilizationEnabled = prefs.getBoolean(PREF_EIS, true)
 
         binding.rawToggle.setOnClickListener {
@@ -329,6 +335,23 @@ class MainActivity : AppCompatActivity() {
             binding.gridOverlay.mode = gridMode
             prefs.edit { putInt(PREF_GRID, gridMode.ordinal) }
             updateModeUi()
+        }
+        binding.aiToggle.setOnClickListener {
+            if (isBusy()) return@setOnClickListener
+            aiEnhanceEnabled = !aiEnhanceEnabled
+            camera.aiEnhanceEnabled = aiEnhanceEnabled
+            prefs.edit { putBoolean(PREF_AI_ENHANCE, aiEnhanceEnabled) }
+            (framePipeline as? DualZoomPipeline)?.setAiEnhanceEnabled(aiEnhanceEnabled)
+            pipeline?.setAiEnhanceEnabled(aiEnhanceEnabled)
+            if (aiEnhanceEnabled) {
+                lifecycleScope.launch(Dispatchers.Default) { NpuPhotoEnhancer.warmUp(applicationContext) }
+            }
+            updateModeUi()
+            Toast.makeText(
+                this,
+                if (aiEnhanceEnabled) R.string.ai_on_toast else R.string.ai_off_toast,
+                Toast.LENGTH_SHORT,
+            ).show()
         }
         binding.hdrToggle.setOnClickListener {
             if (mode == Mode.VIDEO) {
@@ -963,6 +986,8 @@ class MainActivity : AppCompatActivity() {
         binding.watermarkToggle.setText(watermarkStyle.chipLabelRes)
         binding.gridToggle.setText(gridMode.labelRes)
         binding.gridToggle.isSelected = gridMode != GridOverlayView.Mode.OFF
+        binding.aiToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
+        binding.aiToggle.isSelected = aiEnhanceEnabled
         binding.hdrToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
         binding.hdrToggle.isSelected = if (video) videoHdrEnabled else processing != Processing.NONE
         binding.hdrToggle.setText(if (video) R.string.hdr else processing.label)
@@ -1139,6 +1164,7 @@ class MainActivity : AppCompatActivity() {
                         val zoom = if (hlockActive) 1f else (camera.zoom ?: stops[selectedPair].first)
                         zoomer.setDisplayZoom(zoom)
                         zoomer.setHdrNrEnabled(videoHdrEnabled)
+                        zoomer.setAiEnhanceEnabled(aiEnhanceEnabled)
                         camera.faceListener = zoomer::onFaceDetected
                         dualPair = selectedPair
                         zoomer.setPair(dualPair) {}
@@ -1171,6 +1197,7 @@ class MainActivity : AppCompatActivity() {
                         zoomer.start(surface, bufferSize)
                         zoomer.setDisplayZoom(if (hlockActive) 1f else (camera.zoom ?: 1f))
                         zoomer.setHdrNrEnabled(videoHdrEnabled)
+                        zoomer.setAiEnhanceEnabled(aiEnhanceEnabled)
                         camera.faceListener = zoomer::onFaceDetected
                         camera.startPipelineVideoSession(zoomer.surface(0))
                     } else if (usePipeline) {
@@ -1189,6 +1216,7 @@ class MainActivity : AppCompatActivity() {
                         applyStabilizerMode()
                         blend.start(surface, bufferSize)
                         blend.setHdrNrEnabled(videoHdrEnabled)
+                        blend.setAiEnhanceEnabled(aiEnhanceEnabled)
                         camera.zoom?.let(blend::setDisplayZoom)
                         camera.frameInfoListener = blend::onFrameInfo
                         camera.startPipelineVideoSession(blend.inputSurface)
@@ -1411,24 +1439,69 @@ class MainActivity : AppCompatActivity() {
         return current
     }
 
+    private fun opticalStopsForPhoto(): List<Float> {
+        if (currentLens.front) return emptyList()
+        return camera.lenses
+            .filter { !it.front && it.cameraId == currentLens.cameraId }
+            .map { it.zoomFactor }
+            .distinct()
+            .sorted()
+    }
+
     private fun takePhoto() {
         binding.shutterButton.isEnabled = false
         flashViewfinder()
         val activeFilter = photoFilter
         val activeStrength = photoFilterStrength
         val wmMeta = buildWatermarkMeta(watermarkStyle, activeFilter)
+        val runAi = aiEnhanceEnabled
+        val shotZoom = camera.zoom
+        val shotStops = opticalStopsForPhoto()
+        val shotFront = currentLens.front
         captureJob = lifecycleScope.launch {
+            var showedAiStatus = false
             try {
                 val withRaw = rawEnabled && camera.info.rawSize != null
                 val output = camera.capture(deviceOrientation, withRaw)
                 val baseName = ImageSaver.newBaseName()
+                var aiResult: NpuPhotoEnhancer.Result? = null
                 val savedUri = try {
+                    val enhancedJpeg = if (runAi) {
+                        val shotIso = output.result.get(CaptureResult.SENSOR_SENSITIVITY)
+                        val estCrop = NpuPhotoEnhancer.computeDigitalCrop(shotZoom, shotStops, shotFront)
+                        if (estCrop >= 1.22f || (shotIso ?: 0) >= 800) {
+                            showStatus(R.string.ai_processing)
+                            showedAiStatus = true
+                        }
+                        NpuPhotoEnhancer.enhance(
+                            context = applicationContext,
+                            jpeg = output.jpeg,
+                            exifSourceJpeg = output.jpeg,
+                            zoomRatio = shotZoom,
+                            opticalStops = shotStops,
+                            isoHint = shotIso,
+                            isFrontCamera = shotFront,
+                            scratchDir = cacheDir,
+                        ).also { aiResult = it }.jpeg
+                    } else {
+                        output.jpeg
+                    }
+                    val aiDesc = aiResult?.let {
+                        if (it.usedNpu && it.digitalCropFactor >= 1.22f) {
+                            "AI Zoom %.1fx (%s)".format(it.digitalCropFactor, it.accelerator)
+                        } else if (it.usedNpu) {
+                            "AI NPU (%s)".format(it.accelerator)
+                        } else {
+                            "AI Enhance"
+                        }
+                    }
                     val jpegToSave = finalizePhotoJpeg(
-                        jpeg = output.jpeg,
+                        jpeg = enhancedJpeg,
                         exifSourceJpeg = output.jpeg,
                         filter = activeFilter,
                         strength = activeStrength,
                         watermarkMeta = wmMeta,
+                        baseDescription = aiDesc,
                     )
                     saver.saveJpeg(jpegToSave, baseName)
                 } catch (e: Throwable) {
@@ -1439,8 +1512,17 @@ class MainActivity : AppCompatActivity() {
                     saver.saveDng(it, output.result, camera.characteristics, output.orientationDegrees, baseName)
                 }
                 onMediaSaved(savedUri, "image/jpeg")
-                val message = if (output.raw != null) R.string.photo_saved_raw else R.string.photo_saved
-                Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+                val ai = aiResult
+                if (output.raw == null && ai != null && ai.usedNpu && ai.digitalCropFactor >= 1.22f) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.photo_saved_ai_zoom, ai.digitalCropFactor, ai.elapsedMs / 1000f),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                } else {
+                    val message = if (output.raw != null) R.string.photo_saved_raw else R.string.photo_saved
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1451,6 +1533,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.LENGTH_LONG,
                 ).show()
             } finally {
+                if (showedAiStatus && pendingHdrMerges == 0) binding.statusText.visibility = View.GONE
                 binding.shutterButton.isEnabled = cameraStarted
             }
         }
@@ -1466,6 +1549,10 @@ class MainActivity : AppCompatActivity() {
         val activeStrength = photoFilterStrength
         val wmTag = if (look == HdrMerger.Look.BRIGHT) "HDR+" else "HDR"
         val wmMeta = buildWatermarkMeta(watermarkStyle, activeFilter, modeTag = wmTag)
+        val runAi = aiEnhanceEnabled
+        val shotZoom = camera.zoom
+        val shotStops = opticalStopsForPhoto()
+        val shotFront = currentLens.front
         captureJob = lifecycleScope.launch {
             val frames: List<ByteArray>
             try {
@@ -1507,14 +1594,29 @@ class MainActivity : AppCompatActivity() {
                     val start = SystemClock.elapsedRealtime()
                     val merged = HdrMerger.merge(frames, reference, look)
                     val description = "HDR ${look.name.lowercase()}, EV " + look.evSteps.joinToString("/") { "%+.0f".format(it) }
+                    val enhanced = if (runAi) {
+                        NpuPhotoEnhancer.enhance(
+                            context = applicationContext,
+                            jpeg = merged,
+                            exifSourceJpeg = frames[reference],
+                            zoomRatio = shotZoom,
+                            opticalStops = shotStops,
+                            isFrontCamera = shotFront,
+                            alreadyUpright = true,
+                            scratchDir = cacheDir,
+                            baseDescription = description,
+                        ).jpeg
+                    } else {
+                        merged
+                    }
                     val withExif = finalizePhotoJpeg(
-                        jpeg = merged,
+                        jpeg = enhanced,
                         exifSourceJpeg = frames[reference],
                         filter = activeFilter,
                         strength = activeStrength,
                         watermarkMeta = wmMeta,
                         baseDescription = description,
-                        needsExifCopyWhenUnmodified = true,
+                        needsExifCopyWhenUnmodified = !runAi,
                         alreadyUpright = true,
                     )
                     val hdrUri = saver.saveJpeg(withExif, baseName + "_HDR")
@@ -1547,6 +1649,10 @@ class MainActivity : AppCompatActivity() {
         val activeFilter = photoFilter
         val activeStrength = photoFilterStrength
         val wmMeta = buildWatermarkMeta(watermarkStyle, activeFilter, modeTag = "MFNR")
+        val runAi = aiEnhanceEnabled
+        val shotZoom = camera.zoom
+        val shotStops = opticalStopsForPhoto()
+        val shotFront = currentLens.front
         captureJob = lifecycleScope.launch {
             try {
                 // The ISP's own noise reduction and sharpening are off: they smear the fine detail
@@ -1564,14 +1670,30 @@ class MainActivity : AppCompatActivity() {
                 val start = SystemClock.elapsedRealtime()
                 val result = MultiFrameDenoise.merge(frames, reference)
                 val description = "Multi-frame noise reduction, ${result.framesUsed}/$MFNR_FRAMES frames"
+                val enhanced = if (runAi) {
+                    NpuPhotoEnhancer.enhance(
+                        context = applicationContext,
+                        jpeg = result.jpeg,
+                        exifSourceJpeg = frames[reference],
+                        zoomRatio = shotZoom,
+                        opticalStops = shotStops,
+                        isFrontCamera = shotFront,
+                        isMfnr = true,
+                        alreadyUpright = true,
+                        scratchDir = cacheDir,
+                        baseDescription = description,
+                    ).jpeg
+                } else {
+                    result.jpeg
+                }
                 val withExif = finalizePhotoJpeg(
-                    jpeg = result.jpeg,
+                    jpeg = enhanced,
                     exifSourceJpeg = frames[reference],
                     filter = activeFilter,
                     strength = activeStrength,
                     watermarkMeta = wmMeta,
                     baseDescription = description,
-                    needsExifCopyWhenUnmodified = true,
+                    needsExifCopyWhenUnmodified = !runAi,
                     alreadyUpright = true,
                 )
                 val mfnrUri = saver.saveJpeg(withExif, ImageSaver.newBaseName() + "_MFNR")
@@ -1682,6 +1804,7 @@ class MainActivity : AppCompatActivity() {
         const val PREF_VIDEO_HDR = "video_hdr"
         const val PREF_EIS = "video_eis"
         const val PREF_HLOCK = "video_hlock"
+        const val PREF_AI_ENHANCE = "ai_enhance"
         const val PREF_GRID = "grid_mode"
         const val PREF_PHOTO_FILTER = "photo_filter"
         const val PREF_PHOTO_FILTER_STRENGTH = "photo_filter_strength"

@@ -34,6 +34,11 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    androidResources {
+        // Keep TFLite neural-network weights uncompressed for zero-copy mmap into Dimensity NPU.
+        noCompress += "tflite"
+    }
 }
 
 dependencies {
@@ -43,4 +48,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.opencv)
     implementation(libs.androidx.exifinterface)
+    implementation(libs.litert)
+    implementation(libs.litert.gpu)
 }

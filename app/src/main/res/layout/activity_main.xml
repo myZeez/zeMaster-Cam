@@ -37,16 +37,17 @@
         android:orientation="vertical"
         android:paddingBottom="10dp">
 
-        <FrameLayout
+        <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingHorizontal="16dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingHorizontal="12dp"
             android:paddingTop="6dp">
 
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_gravity="start|center_vertical"
                 android:orientation="horizontal">
 
                 <TextView
@@ -58,14 +59,14 @@
                 <TextView
                     android:id="@+id/filterToggle"
                     style="@style/ToggleChip"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="5dp"
                     android:text="@string/filter_chip"
                     android:visibility="gone" />
 
                 <TextView
                     android:id="@+id/watermarkToggle"
                     style="@style/ToggleChip"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="5dp"
                     android:text="@string/watermark"
                     android:visibility="gone" />
 
@@ -78,36 +79,46 @@
                 <TextView
                     android:id="@+id/eisToggle"
                     style="@style/ToggleChip"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="5dp"
                     android:text="@string/eis"
                     android:visibility="gone" />
 
                 <TextView
                     android:id="@+id/hlockToggle"
                     style="@style/ToggleChip"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="5dp"
                     android:text="@string/hlock"
                     android:visibility="gone" />
             </LinearLayout>
 
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
             <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_gravity="end|center_vertical"
                 android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/aiToggle"
+                    style="@style/ToggleChip"
+                    android:text="@string/ai_chip" />
 
                 <TextView
                     android:id="@+id/gridToggle"
                     style="@style/ToggleChip"
+                    android:layout_marginStart="5dp"
                     android:text="@string/grid_off" />
 
                 <TextView
                     android:id="@+id/hdrToggle"
                     style="@style/ToggleChip"
-                    android:layout_marginStart="6dp"
+                    android:layout_marginStart="5dp"
                     android:text="@string/hdr" />
             </LinearLayout>
-        </FrameLayout>
+        </LinearLayout>
     </LinearLayout>
 
     <TextView

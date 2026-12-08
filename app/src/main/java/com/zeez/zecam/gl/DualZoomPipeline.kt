@@ -1075,41 +1075,42 @@ class DualZoomPipeline(
                 val clipPct = clipped * 100f / total
                 val crushPct = crushed * 100f / total
 
-                // Restrained Apple-style ETTR highlight protection (capped at -0.75..-0.85 EV):
-                // Pulling an 8-bit ISP stream harder than ~0.85 EV forces MediaTek's ISP into its
-                // dark-end saturation boost and turns sunlit clouds muddy grey when lifted back.
+                // True highlight-detail ETTR (up to -1.55 EV in low-ISO bright sun/clouds):
+                // In 8-bit video, once a highlight clips to 255 on the sensor, shader compression
+                // only produces a flat faded blob. Pulling sensor EV deeper at low ISO preserves
+                // real cloud texture, blue sky gradients, and a crisp afternoon sun disc.
                 if (hdrNrEnabled) {
                     val iso = telemetry?.iso ?: 100
-                    val isoFactor = ((1000f - iso) / 800f).coerceIn(0f, 1f)
-                    val extremeSunBoost = if (clipPct > 6.0f && iso <= 160) {
-                        ((clipPct - 6.0f) / 10.0f).coerceIn(0f, 1f) * 0.15f
+                    val isoFactor = ((1000f - iso) / 850f).coerceIn(0f, 1f)
+                    val extremeSunBoost = if ((clipPct > 2.5f || p95Norm > 0.94f) && iso <= 220) {
+                        ((clipPct - 1.5f) / 7.0f).coerceIn(0f, 1f) * 0.45f
                     } else {
                         0f
                     }
-                    val baseMaxPull = 0.25f + 0.48f * isoFactor + extremeSunBoost
-                    val maxPull = (if (targetFaceDetected) baseMaxPull * 0.80f else baseMaxPull).coerceAtMost(0.85f)
-                    val shadowHasRoom = p05Norm >= 0.055f || clipPct > 6.0f
+                    val baseMaxPull = 0.35f + 0.85f * isoFactor + extremeSunBoost
+                    val maxPull = (if (targetFaceDetected) baseMaxPull * 0.85f else baseMaxPull).coerceAtMost(1.55f)
+                    val shadowHasRoom = p05Norm >= 0.045f || clipPct > 2.5f
                     var nextEv = ettrEvPull
                     when {
-                        clipPct > 8.5f && shadowHasRoom -> nextEv -= 0.06f
-                        (clipPct > 3.5f || p95Norm > 0.93f) && shadowHasRoom -> nextEv -= 0.035f
-                        clipPct < 1.0f && (p95Norm < 0.78f || p05Norm < 0.045f) && meanNorm < 0.52f -> nextEv += 0.035f
+                        clipPct > 5.0f && shadowHasRoom -> nextEv -= 0.08f
+                        (clipPct > 1.2f || p95Norm > 0.89f) && shadowHasRoom -> nextEv -= 0.045f
+                        clipPct < 0.4f && (p95Norm < 0.74f || p05Norm < 0.040f) && meanNorm < 0.50f -> nextEv += 0.04f
                     }
                     nextEv = nextEv.coerceIn(-maxPull, 0f)
                     ettrEvPull = nextEv
                     onHdrEvRequest?.invoke(nextEv)
-                    smoothEvPull += (-nextEv - smoothEvPull) * 0.12f
+                    smoothEvPull += (-nextEv - smoothEvPull) * 0.14f
                 } else {
                     ettrEvPull = 0f
                     smoothEvPull = 0f
                 }
 
-                // Open dark shadows naturally & keep highlights smooth (prevents crushed backlit silhouettes).
-                val faceBacklightBonus = if (targetFaceDetected && (clipPct > 2.5f || p95Norm > 0.86f)) 0.06f else 0f
+                // Open dark shadows naturally & keep highlights rich with real detail.
+                val faceBacklightBonus = if (targetFaceDetected && (clipPct > 2.0f || p95Norm > 0.86f)) 0.08f else 0f
                 val targetLift = ((0.24f - p05Norm) * 1.10f + (0.45f - meanNorm).coerceAtLeast(0f) * 0.34f + faceBacklightBonus)
-                    .coerceIn(0.06f, 0.36f)
-                val targetCompress = ((p95Norm - 0.56f) * 0.92f + (clipPct / 100f) * 0.95f)
-                    .coerceIn(0.16f, 0.52f)
+                    .coerceIn(0.06f, 0.38f)
+                val targetCompress = ((p95Norm - 0.50f) * 1.15f + (clipPct / 100f) * 1.80f)
+                    .coerceIn(0.18f, 0.78f)
                 smoothShadowLift += (targetLift - smoothShadowLift) * TONE_SMOOTH_ALPHA
                 smoothHiCompress += (targetCompress - smoothHiCompress) * TONE_SMOOTH_ALPHA
 
@@ -1827,25 +1828,33 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.22, 0.54, ySrgb);
             faceFill = pMask * darkFace * (0.16 + 0.36 * backlightCtx);
         }
-        float shdStops = uEvPull * 1.12 + uShadowLift + 0.06 + faceFill;
-        float midStops = uEvPull * 0.90 + uShadowLift * 0.08 + faceFill * 0.30;
-        float hiStops = uEvPull * 0.24 - uHiCompress * 0.16;
-        float wMid = smoothstep(0.08, 0.45, guide);
-        float wHi = smoothstep(0.52, 0.88, guide);
+        float shdStops = uEvPull * 1.14 + uShadowLift + 0.06 + faceFill;
+        float midStops = uEvPull * 0.94 + uShadowLift * 0.08 + faceFill * 0.30;
+        // Keep full ETTR highlight protection (do not lift highlights back up with +uEvPull)
+        // so bright clouds, blue sky, and afternoon sun retain real sensor texture.
+        float hiStops = -uHiCompress * 0.34;
+        float wMid = smoothstep(0.08, 0.44, guide);
+        float wHi = smoothstep(0.50, 0.84, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
+
+        // Local highlight micro-contrast preservation (clouds vs blue sky, crisp sun disc):
+        // Active ONLY when both pixel & neighborhood are bright (zero dark halo on silhouettes).
+        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma);
+        float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
+        stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0));
 
         // Lock deep blacks (black hair/cables) clean & non-milky while lifting true shadow detail.
         float blackProtect = smoothstep(0.025, 0.105, ySrgb);
         float yHdr = yLin * exp2(stops * blackProtect);
 
-        // Smooth BT.2390-style scalar luminance highlight shoulder (clean bright sky & LEDs).
-        float shStart = mix(0.76, 0.65, clamp(uHiCompress, 0.0, 1.0));
+        // High-knee highlight roll-off: preserves crisp white cloud peaks & sun core without fading.
+        float shStart = mix(0.84, 0.72, clamp(uHiCompress, 0.0, 1.0));
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        float ySoft = softContrastCurve(yMidSrgb, 0.10, 0.04);
+        float ySoft = softContrastCurve(yMidSrgb, 0.08, 0.03);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
         // SDR: gentle latitude expansion + open shadows to counter MediaTek's harsh S-curve.
@@ -2050,23 +2059,27 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.22, 0.54, ySrgb);
             faceFill = pMask * darkFace * (0.16 + 0.36 * backlightCtx);
         }
-        float shdStops = uEvPull * 1.12 + uShadowLift + 0.06 + faceFill;
-        float midStops = uEvPull * 0.90 + uShadowLift * 0.08 + faceFill * 0.30;
-        float hiStops = uEvPull * 0.24 - uHiCompress * 0.16;
-        float wMid = smoothstep(0.08, 0.45, guide);
-        float wHi = smoothstep(0.52, 0.88, guide);
+        float shdStops = uEvPull * 1.14 + uShadowLift + 0.06 + faceFill;
+        float midStops = uEvPull * 0.94 + uShadowLift * 0.08 + faceFill * 0.30;
+        float hiStops = -uHiCompress * 0.34;
+        float wMid = smoothstep(0.08, 0.44, guide);
+        float wHi = smoothstep(0.50, 0.84, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
+
+        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma);
+        float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
+        stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0));
 
         float blackProtect = smoothstep(0.025, 0.105, ySrgb);
         float yHdr = yLin * exp2(stops * blackProtect);
 
-        float shStart = mix(0.76, 0.65, clamp(uHiCompress, 0.0, 1.0));
+        float shStart = mix(0.84, 0.72, clamp(uHiCompress, 0.0, 1.0));
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0002) ? pow(clamp(yHdr, 0.0002, 1.0), 0.45454545) : 0.0;
-        float ySoft = softContrastCurve(yMidSrgb, 0.10, 0.04);
+        float ySoft = softContrastCurve(yMidSrgb, 0.08, 0.03);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
         float ySoft = softContrastCurve(ySrgb, 0.20, 0.10);

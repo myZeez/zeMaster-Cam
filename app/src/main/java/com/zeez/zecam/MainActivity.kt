@@ -359,16 +359,9 @@ class MainActivity : AppCompatActivity() {
                 videoHdrEnabled = !videoHdrEnabled
                 camera.videoHdrEnabled = videoHdrEnabled
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, videoHdrEnabled) }
-                val hlg10SwitchNeeded = !currentLens.front && !horizonLockEnabled &&
-                    (camera.hlg10Active || (cameraStarted && camera.info.hlg10Supported &&
-                        ((profile.video60HdrMode && preferredDualPair == VIDEO_MODE_MAIN_60) || profile.lightweightGpuOnly)))
                 val gpu = framePipeline as? DualZoomPipeline
                 val blend = pipeline
-                if (hlg10SwitchNeeded) {
-                    // Switching between 8-bit GPU SDR and native 10-bit HLG10 requires rebuilding the session.
-                    updateModeUi()
-                    restartCamera(200L)
-                } else if (gpu != null) {
+                if (gpu != null) {
                     gpu.setHdrNrEnabled(videoHdrEnabled)
                     updateModeUi()
                 } else if (blend != null) {
@@ -1005,12 +998,9 @@ class MainActivity : AppCompatActivity() {
         binding.fpsToggle.visibility =
             if (video && !currentLens.front && (profile.dualZoomVideo || profile.video60HdrMode)) View.VISIBLE else View.GONE
         val is2k60 = profile.highFpsVideoMaxWidth >= 2560 && !camera.hfpsRefused
-        val isHlg10 = cameraStarted && !horizonLockEnabled && (camera.hlg10Active ||
-            (videoHdrEnabled && camera.info.hlg10Supported && preferredDualPair == VIDEO_MODE_MAIN_60))
         binding.fpsToggle.setText(
             when (preferredDualPair) {
                 VIDEO_MODE_MAIN_60 -> when {
-                    is2k60 && isHlg10 -> R.string.video_2k_60_hlg10
                     is2k60 && videoHdrEnabled -> R.string.video_2k_60_hdr
                     is2k60 -> R.string.video_2k_60_sdr
                     videoHdrEnabled -> R.string.video_60_hdr
@@ -1082,18 +1072,17 @@ class MainActivity : AppCompatActivity() {
                 camera.applySettings(controlsPanel.settings)
 
                 // Back-camera video modes:
-                //  - Native 10-bit HLG10 (BT.2020 HLG + HEVC Main10 + HW EIS): used automatically in
-                //    2K HDR60 (and on lightweight devices when sensor+codec support HLG10) for true
-                //    10-bit Apple-like dynamic range with zero GPU copy overhead.
+                //  - TextureView is an 8-bit SDR surface (feeding 10-bit HLG10 directly into
+                //    TextureView causes severe over-contrast), so 2K HDR60 uses our proven 2K60
+                //    GPU pipeline with zero-hue-shift Apple natural tone mapping + Hardware EIS.
                 //  - Flagship Dual-Lens 30p (Xiaomi 15T Pro): dual physical streams 0.6x-10x + 400Hz Gyro EIS.
                 //  - Lightweight fallback (Redmi Note 14 Pro 5G): direct Camera2 SDR or 5-tap GPU HDR/HLOCK.
-                val wantHlg10 = mode == Mode.VIDEO && videoHdrEnabled && !currentLens.front &&
-                    !wantHlock && !wantSwGyroForNoHwEis && info.hlg10Supported &&
-                    (want60 || profile.lightweightGpuOnly)
+                val wantHlg10 = false
                 val stops = if (info.zoomRange != null) lensStops() else emptyList()
                 val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && !wantSingleMain && !info.vendorVideo &&
                     info.videoFps == CameraController.DEFAULT_VIDEO_FPS && stops.size >= 2
+                if (!dual) dualStops = emptyList()
                 val singleMainPipeline = profile.gpuVideoPipeline && wantSingleMain && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && info.zoomRange != null
                 val initZoomForPair = if (wantHlock) 1f else (camera.zoom ?: 1f)
@@ -1381,6 +1370,7 @@ class MainActivity : AppCompatActivity() {
         camera.close()
         camera.frameInfoListener = null
         camera.faceListener = null
+        dualStops = emptyList()
         pairJob?.cancel()
         pairJob = null
         pairWaiters.clear()

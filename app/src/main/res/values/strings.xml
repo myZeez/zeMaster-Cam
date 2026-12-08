@@ -26,6 +26,8 @@
     <string name="video_30_sdr">30p</string>
     <string name="video_60_hdr">HDR 60p</string>
     <string name="video_60_sdr">1× 60p</string>
+    <string name="video_2k_60_hdr">2K HDR60</string>
+    <string name="video_2k_60_sdr">2K 60p</string>
     <string name="eis">EIS</string>
     <string name="hlock">HLOCK</string>
     <string name="hlock_on_toast">Horizon Lock 360° aktif (khusus 1×)</string>

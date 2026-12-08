@@ -994,9 +994,15 @@ class MainActivity : AppCompatActivity() {
 
         binding.fpsToggle.visibility =
             if (video && !currentLens.front && (profile.dualZoomVideo || profile.video60HdrMode)) View.VISIBLE else View.GONE
+        val is2k60 = profile.highFpsVideoMaxWidth >= 2560 && !camera.hfpsRefused
         binding.fpsToggle.setText(
             when (preferredDualPair) {
-                VIDEO_MODE_MAIN_60 -> if (videoHdrEnabled) R.string.video_60_hdr else R.string.video_60_sdr
+                VIDEO_MODE_MAIN_60 -> when {
+                    is2k60 && videoHdrEnabled -> R.string.video_2k_60_hdr
+                    is2k60 -> R.string.video_2k_60_sdr
+                    videoHdrEnabled -> R.string.video_60_hdr
+                    else -> R.string.video_60_sdr
+                }
                 else -> if (videoHdrEnabled) R.string.video_30_hdr else R.string.video_30_sdr
             },
         )

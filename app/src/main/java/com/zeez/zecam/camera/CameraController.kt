@@ -350,7 +350,12 @@ class CameraController(context: Context) {
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
         val stdFpsSupported = fpsRanges.any { it.upper == videoFps && it.lower == videoFps }
-        val hfpsKey = if (video && !vendorSession && videoFps >= HIGH_VIDEO_FPS && !stdFpsSupported && !hfpsRefused) {
+        val profileMaxW = if (videoFps >= HIGH_VIDEO_FPS) DeviceProfile.current.highFpsVideoMaxWidth else VIDEO_MAX_WIDTH
+        // MediaTek Camera2 only lists 1080p at 16.67ms in StreamConfigurationMap; 2K (2560x1440)
+        // and 4K at 60fps with Hardware EIS are unlocked via hfpsMode=1 (availableHfpsEISMaxResolutions).
+        val needHfpsForHighRes = video && !vendorSession && videoFps >= HIGH_VIDEO_FPS &&
+            profileMaxW > VIDEO_MAX_WIDTH && hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled) >= profileMaxW
+        val hfpsKey = if (video && !vendorSession && videoFps >= HIGH_VIDEO_FPS && (!stdFpsSupported || needHfpsForHighRes) && !hfpsRefused) {
             hfps60Key(chars)
         } else {
             null
@@ -370,14 +375,18 @@ class CameraController(context: Context) {
         if (hfpsKey != null) {
             vendorKeys = vendorKeys + hfpsKey
         }
-        // Optimal 1080p Full HD across all video modes (1:1 with preview, compact HEVC, fast GPU HDR);
+        // Optimal 1080p for 30p dual-lens, and up to 2K QHD (2560x1440) @ 60fps HDR on flagship;
         // photos continue using full sensor resolution (jpegSize / rawSize untouched).
-        // Note: MediaTek HFPS 60fps unlocks 1920x1080@60 via hfpsMode=1 while StreamConfigurationMap
-        // still lists 33.3ms minFrameDuration for regular sessions, so filter at 30fps duration for HFPS.
+        // MediaTek HFPS 60fps unlocks 1080p60/2K60/4K60 via hfpsMode=1 while StreamConfigurationMap
+        // still lists 33.3ms minFrameDuration for >1080p, so query sizes at 30fps duration for HFPS.
         val videoSize = if (vendorSession) VENDOR_VIDEO_SIZE else {
             val sizeQueryNs = if (hfps60Requested) 1_000_000_000L / DEFAULT_VIDEO_FPS else videoFrameNs
-            val profileMaxW = if (fps >= HIGH_VIDEO_FPS) DeviceProfile.current.highFpsVideoMaxWidth else VIDEO_MAX_WIDTH
-            val maxW = if (hfps60Requested) minOf(hfpsMaxWidth(chars), profileMaxW) else profileMaxW
+            val effectiveProfileMaxW = if (fps >= HIGH_VIDEO_FPS) DeviceProfile.current.highFpsVideoMaxWidth else VIDEO_MAX_WIDTH
+            val maxW = if (hfps60Requested) {
+                minOf(hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled), effectiveProfileMaxW)
+            } else {
+                effectiveProfileMaxW
+            }
             CameraSizeUtils.chooseVideoSize(map, sizeQueryNs, maxW)
         }
         val videoPreviewSize = if (vendorSession) VENDOR_VIDEO_SIZE else CameraSizeUtils.choosePreviewSize(map, videoSize)
@@ -430,18 +439,28 @@ class CameraController(context: Context) {
     private fun vendorEisKeys(chars: CameraCharacteristics): List<VendorKey> =
         listOfNotNull(intKey(chars, VENDOR_EIS_MODE, 1), intKey(chars, VENDOR_PREVIEW_EIS, 1)).takeIf { it.size == 2 }.orEmpty()
 
-    /** MediaTek HFPS 1080p60 vendor session key (used when standard AE FPS ranges stop at 30fps). */
+    /** MediaTek HFPS 60fps vendor session key (unlocks 60fps & 2K/4K60 with Hardware EIS). */
     private fun hfps60Key(chars: CameraCharacteristics): VendorKey? {
         val modes = charIntArray(chars, VENDOR_AVAILABLE_HFPS_MODES) ?: return null
         if (1 !in modes) return null
-        val maxRes = charIntArray(chars, VENDOR_AVAILABLE_HFPS_MAX_RES)
-        if (maxRes != null && maxRes.size >= 3 && maxRes[2] < HIGH_VIDEO_FPS) return null
+        if (hfpsMaxWidth(chars, requireEis = false) < 1280) return null
         return intKey(chars, VENDOR_HFPS_MODE, 1)
     }
 
-    private fun hfpsMaxWidth(chars: CameraCharacteristics): Int {
-        val maxRes = charIntArray(chars, VENDOR_AVAILABLE_HFPS_MAX_RES)
-        return if (maxRes != null && maxRes.isNotEmpty() && maxRes[0] >= 1280) maxRes[0] else VIDEO_MAX_WIDTH
+    /** Parses MediaTek (width, height, fps) triples to find the highest supported 60fps width. */
+    private fun hfpsMaxWidth(chars: CameraCharacteristics, requireEis: Boolean): Int {
+        val table = (if (requireEis) charIntArray(chars, VENDOR_AVAILABLE_HFPS_EIS_MAX_RES) else null)
+            ?: charIntArray(chars, VENDOR_AVAILABLE_HFPS_MAX_RES)
+            ?: return VIDEO_MAX_WIDTH
+        var bestW = 0
+        var i = 0
+        while (i + 2 < table.size) {
+            val w = table[i]
+            val fps = table[i + 2]
+            if (fps >= HIGH_VIDEO_FPS && w > bestW) bestW = w
+            i += 3
+        }
+        return if (bestW >= 1280) bestW else VIDEO_MAX_WIDTH
     }
 
     /**
@@ -1388,6 +1407,7 @@ class CameraController(context: Context) {
         private const val VENDOR_PREVIEW_EIS = "com.mediatek.eisfeature.previeweis"
         private const val VENDOR_AVAILABLE_HFPS_MODES = "com.mediatek.streamingfeature.availableHfpsModes"
         private const val VENDOR_AVAILABLE_HFPS_MAX_RES = "com.mediatek.streamingfeature.availableHfpsMaxResolutions"
+        private const val VENDOR_AVAILABLE_HFPS_EIS_MAX_RES = "com.mediatek.streamingfeature.availableHfpsEISMaxResolutions"
         private const val VENDOR_HFPS_MODE = "com.mediatek.streamingfeature.hfpsMode"
         private const val VENDOR_AVAILABLE_3DNR_MODES = "com.mediatek.nrfeature.available3dnrmodes"
         private const val VENDOR_3DNR_MODE = "com.mediatek.nrfeature.3dnrmode"

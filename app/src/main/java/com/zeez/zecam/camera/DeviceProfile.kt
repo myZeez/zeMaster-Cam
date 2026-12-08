@@ -64,7 +64,9 @@ data class DeviceProfile(
                     dualZoomVideo = true,
                     video60HdrMode = true,
                     mainVideoTargetFps = 30,
-                    highFpsVideoMaxWidth = 1920,
+                    // True 2K QHD (2560x1440) @ 60fps HDR with Hardware PREVIEW_STABILIZATION EIS
+                    // (advertised up to 3840x2160@60fps in MediaTek availableHfpsEISMaxResolutions).
+                    highFpsVideoMaxWidth = 2560,
                     gpuVideoPipeline = true,
                     lightweightGpuOnly = false,
                     horizonLockSupported = true,

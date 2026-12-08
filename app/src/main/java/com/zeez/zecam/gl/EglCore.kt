@@ -54,6 +54,11 @@ class EglCore {
         check(EGL14.eglMakeCurrent(display, surface, surface, context)) { "eglMakeCurrent failed" }
     }
 
+    /** Disables display VSync blocking on the currently bound surface so preview never stalls encoding. */
+    fun disableSwapInterval() {
+        EGL14.eglSwapInterval(display, 0)
+    }
+
     /** Presents the frame; [timestampNs] becomes the encoder's presentation time. */
     fun swap(surface: EGLSurface, timestampNs: Long) {
         EGLExt.eglPresentationTimeANDROID(display, surface, timestampNs)

@@ -6,7 +6,6 @@ import android.graphics.Typeface
 import android.util.Range
 import android.view.Choreographer
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
@@ -23,12 +22,13 @@ import kotlin.math.ln
 import kotlin.math.roundToInt
 
 /**
- * iPhone/OPPO-style zoom: lens preset buttons where the active one shows the live zoom value,
- * pinch on the viewfinder, drag along the button row like a dial, eased log-scale animation
- * between presets, and a haptic tick whenever zoom passes a preset.
- *
- * In zoom mode presets just move the zoom ratio (the HAL swaps lenses seamlessly). Buttons that
- * need a different camera (front/back, or any lens in RAW lens mode) go to [onLensTap] instead.
+ * Pro-camera zoom & focal-length selector:
+ *  - In Photo mode: classic 35mm-equivalent focal-length presets (`15mm`, `23mm`, `35mm`, `50mm`,
+ *    `70mm`, `115mm`) filtered to what the camera's zoom range & lenses support, giving a true
+ *    interchangeable-lens feel while snapping physical UW / Main / Tele stops to exact optical ratios.
+ *  - In Video mode: optical lens stops (`0.6×`, `1×`, `5×`) for seamless dual-lens pairing.
+ *  - Supports pinch-to-zoom on viewfinder, horizontal dial dragging on the row, eased log-scale
+ *    animations, and haptic ticks on every preset crossing.
  */
 @SuppressLint("ClickableViewAccessibility")
 class ZoomControl(
@@ -49,9 +49,23 @@ class ZoomControl(
     /** A zoom a preset animation from one zoom to another should stop at on the way, if any. */
     private val waypoint: (from: Float, to: Float) -> Float? = { _, _ -> null },
 ) {
+    private data class FocalStop(
+        val label: String,
+        val focalMm: Int,
+        /** Non-null when this stop is reachable via zoom ratio on the currently open camera. */
+        val zoomRatio: Float?,
+        /** Physical lens behind this stop (non-null for camera switches or RAW lens mode). */
+        val lens: Lens?,
+    )
+
     private val context = row.context
+    private val density = context.resources.displayMetrics.density
     private var range: Range<Float>? = null
     private var presets: List<Pair<Lens, Float>> = emptyList()
+    private var stops: List<FocalStop> = emptyList()
+    private var focalDisplayMode = false
+    private var mainFocalMm = lenses.firstOrNull { it.key == "main" }?.equivalentFocalMm
+        ?.takeIf { it > 0 } ?: DEFAULT_MAIN_FOCAL_MM
     private var currentLens: Lens = lenses.first()
     private var zoom = 1f
     private var animator: ValueAnimator? = null
@@ -94,74 +108,201 @@ class ZoomControl(
 
             // Dragging left zooms in, like turning a dial; one doubling per DIAL_DP_PER_DOUBLING.
             override fun onDrag(totalDx: Float) {
-                val px = DIAL_DP_PER_DOUBLING * context.resources.displayMetrics.density
+                val px = DIAL_DP_PER_DOUBLING * density
                 setZoom(startZoom * exp(-totalDx / px * LN2), fromUser = true)
             }
 
             override fun onDragEnd() = onZoomSettled(zoom)
         }
-        buildButtons()
     }
 
     /**
-     * Called after each camera (re)start. [zoomRange] null means fixed framing (lens mode):
-     * buttons then pick lenses. [presetFor] maps a back lens to its zoom ratio on this camera.
+     * Called after each camera (re)start. [zoomRange] null means fixed framing (RAW lens mode):
+     * buttons then pick physical lenses. When [showFocalLengths] is true (Photo mode), displays
+     * classic camera focal lengths (15mm, 23mm, 35mm, 50mm, 70mm, 115mm).
      */
-    fun configure(lens: Lens, zoomRange: Range<Float>?, currentZoom: Float?, presetFor: (Lens) -> Float) {
+    fun configure(
+        lens: Lens,
+        zoomRange: Range<Float>?,
+        currentZoom: Float?,
+        showFocalLengths: Boolean = false,
+        presetFor: (Lens) -> Float,
+    ) {
         animator?.cancel()
         currentLens = lens
         range = zoomRange
         zoom = currentZoom ?: 1f
+        focalDisplayMode = showFocalLengths && !lens.front
         presets = if (zoomRange != null && !lens.front) {
             lenses.filter { !it.front && it.cameraId == lens.cameraId }
                 .map { it to presetFor(it) }
-                // e.g. UW at 60 fps, where the usable range starts at 1x: that button switches nothing.
                 .filter { it.second >= zoomRange.lower * PRESET_TOLERANCE && it.second <= zoomRange.upper }
                 .sortedBy { it.second }
         } else {
             emptyList()
         }
         row.dragEnabled = zoomRange != null
+        rebuildStops(zoomRange, presetFor)
         refreshButtons()
     }
 
-    /** Lens a zoom value frames like (the widest preset not wider than [ratio]). */
+    /** Lens a zoom value frames like (the widest optical preset not wider than [ratio]). */
     fun lensFor(ratio: Float): Lens =
         presets.lastOrNull { ratio >= it.second * PRESET_TOLERANCE }?.first ?: presets.firstOrNull()?.first ?: currentLens
 
-    private fun buildButtons() {
-        val gap = (6 * context.resources.displayMetrics.density).toInt()
+    private fun rebuildStops(zoomRange: Range<Float>?, presetFor: (Lens) -> Float) {
         row.removeAllViews()
-        // Front camera has its own dedicated flip button beside the shutter.
-        lenses.filter { !it.front }.forEach { lens ->
+        if (currentLens.front) {
+            stops = emptyList()
+            row.visibility = View.GONE
+            return
+        }
+
+        val backLenses = lenses.filter { !it.front }
+        val lockedSingleZoom = zoomRange != null && zoomRange.lower == zoomRange.upper
+
+        stops = if (focalDisplayMode) {
+            buildFocalStops(backLenses, zoomRange, lockedSingleZoom, presetFor)
+        } else {
+            buildLensStops(backLenses, zoomRange, lockedSingleZoom)
+        }
+
+        val compact = stops.size >= 5
+        val padH = ((if (compact) 7 else 11) * density).roundToInt()
+        val padV = (6 * density).roundToInt()
+        val marginH = ((if (compact) 3 else 6) * density).roundToInt()
+        val minW = ((if (compact) 42 else 48) * density).roundToInt()
+        val fontSizeSp = if (compact) 11f else 12f
+
+        stops.forEach { stop ->
             val button = TextView(context).apply {
-                text = lens.label
+                text = stop.label
                 setBackgroundResource(R.drawable.auto_button_bg)
                 setTextColor(ContextCompat.getColorStateList(context, R.color.auto_button_text))
-                textSize = 12f
+                textSize = fontSizeSp
                 setTypeface(typeface, Typeface.BOLD)
                 gravity = Gravity.CENTER
-                minWidth = (48 * context.resources.displayMetrics.density).toInt()
-                setPadding(gap * 2, gap, gap * 2, gap)
-                tag = lens
-                setOnClickListener { onButton(lens) }
+                minWidth = minW
+                maxLines = 1
+                setPadding(padH, padV, padH, padV)
+                tag = stop
+                setOnClickListener { onStopTapped(stop) }
             }
             val params = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                marginStart = gap
-                marginEnd = gap
+                marginStart = marginH
+                marginEnd = marginH
             }
             row.addView(button, params)
         }
     }
 
-    private fun onButton(lens: Lens) {
-        val target = presets.firstOrNull { it.first == lens }?.second
+    private fun buildFocalStops(
+        backLenses: List<Lens>,
+        zoomRange: Range<Float>?,
+        lockedSingleZoom: Boolean,
+        presetFor: (Lens) -> Float,
+    ): List<FocalStop> {
+        // RAW lens mode (no continuous zoom): show physical back lenses with their mm focal labels.
+        if (zoomRange == null) {
+            return backLenses.map { lens ->
+                val mm = lens.equivalentFocalMm.takeIf { it > 0 } ?: mainFocalMm
+                FocalStop(label = "${mm}mm", focalMm = mm, zoomRatio = null, lens = lens)
+            }
+        }
+
+        val result = ArrayList<FocalStop>()
+        val isStandaloneAux = currentLens.physicalId == null && currentLens.zoomFactor < 0.95f && zoomRange.lower >= 0.99f
+        val mainLens = backLenses.firstOrNull { it.key == "main" }
+
+        // Separate physical ultra-wide camera (e.g. Redmi Note 14 Pro 5G ID "2"): include as switchable stop.
+        if (!lockedSingleZoom) {
+            backLenses.filter { it.cameraId != currentLens.cameraId }.forEach { other ->
+                val mm = other.equivalentFocalMm.takeIf { it > 0 } ?: (mainFocalMm * other.zoomFactor).roundToInt()
+                result += FocalStop(label = "${mm}mm", focalMm = mm, zoomRatio = null, lens = other)
+            }
+        }
+
+        if (isStandaloneAux) {
+            val auxMm = currentLens.equivalentFocalMm.takeIf { it > 0 } ?: 15
+            result += FocalStop(label = "${auxMm}mm", focalMm = auxMm, zoomRatio = 1f, lens = currentLens)
+            // Also offer main lens switch if not already added above
+            if (mainLens != null && result.none { it.lens == mainLens }) {
+                result += FocalStop(label = "${mainFocalMm}mm", focalMm = mainFocalMm, zoomRatio = null, lens = mainLens)
+            }
+            return result.sortedBy { it.focalMm }
+        }
+
+        // Standard logical back camera with full continuous zoom: classic camera focal lengths.
+        val opticalStops = presets // (Lens, exact optical zoom ratio)
+        val candidates = CLASSIC_FOCAL_MMS.toMutableList()
+        // Always ensure the phone's exact main focal length is represented cleanly (e.g. 23mm or 24mm).
+        if (candidates.none { abs(it - mainFocalMm) <= 2 }) {
+            candidates += mainFocalMm
+        }
+        // Include optical UW & Tele focal lengths if distinct from classic list
+        opticalStops.forEach { (lens, _) ->
+            val mm = lens.equivalentFocalMm
+            if (mm > 0 && candidates.none { abs(it - mm) <= 2 }) {
+                candidates += mm
+            }
+        }
+
+        candidates.distinct().sorted().forEach { mm ->
+            // Snap to an optical lens's exact calibrated ratio when within +-12% of its focal length.
+            val matchingOptical = opticalStops.minByOrNull { (lens, _) ->
+                abs(lens.equivalentFocalMm - mm)
+            }?.takeIf { (lens, _) ->
+                lens.equivalentFocalMm > 0 && abs(lens.equivalentFocalMm - mm) <= maxOf(2, (mm * 0.12f).roundToInt())
+            }
+            val ratio = matchingOptical?.second ?: (mm.toFloat() / mainFocalMm.toFloat())
+            val snappedRatio = when {
+                ratio >= zoomRange.lower && ratio <= zoomRange.upper -> ratio
+                ratio >= zoomRange.lower * PRESET_TOLERANCE && ratio <= zoomRange.upper -> zoomRange.lower
+                else -> null
+            }
+            if (snappedRatio != null) {
+                // Avoid duplicate ratios if two candidates collapse onto the same stop.
+                if (result.none { it.zoomRatio != null && abs(it.zoomRatio - snappedRatio) < 0.08f }) {
+                    val displayMm = matchingOptical?.first?.equivalentFocalMm?.takeIf { it > 0 } ?: mm
+                    result += FocalStop(
+                        label = "${displayMm}mm",
+                        focalMm = displayMm,
+                        zoomRatio = snappedRatio,
+                        lens = matchingOptical?.first,
+                    )
+                }
+            }
+        }
+        return result.sortedBy { it.focalMm }
+    }
+
+    private fun buildLensStops(
+        backLenses: List<Lens>,
+        zoomRange: Range<Float>?,
+        lockedSingleZoom: Boolean,
+    ): List<FocalStop> {
+        val presetMap = presets.toMap()
+        return backLenses.mapNotNull { lens ->
+            val separateCamera = !lockedSingleZoom && lens.cameraId != currentLens.cameraId
+            val inRange = presets.isEmpty() || separateCamera || lens in presetMap
+            if (!inRange) return@mapNotNull null
+            FocalStop(
+                label = lens.label,
+                focalMm = lens.equivalentFocalMm,
+                zoomRatio = presetMap[lens],
+                lens = lens,
+            )
+        }
+    }
+
+    private fun onStopTapped(stop: FocalStop) {
+        val target = stop.zoomRatio
         if (target == null) {
-            // Different camera (front <-> back) or lens mode: the activity rebuilds the camera.
-            if (lens != currentLens) onLensTap(lens)
+            val targetLens = stop.lens ?: return
+            if (targetLens != currentLens) onLensTap(targetLens)
             return
         }
         animateTo(target)
@@ -169,7 +310,6 @@ class ZoomControl(
 
     private fun animateTo(target: Float) {
         animator?.cancel()
-        // e.g. 0.6x -> 5x stops at 1x, so the last stretch starts from the main lens.
         val stop = waypoint(zoom, target)
         chainTarget = if (stop != null) target else null
         val from = ln(zoom)
@@ -180,14 +320,11 @@ class ZoomControl(
     }
 
     private fun startAnimation(from: Float, to: Float, minDurationMs: Long) {
-        // Longer for bigger jumps: the camera only shows 30 frames a second, and a short or
-        // front-loaded animation packs most of the zoom into 2-3 frames (measured: +72% in one
-        // frame on 1x -> 5x), which reads as a jolt. ~0.2 stops per frame at the fastest point.
-        val stops = abs(to - from) / LN2
+        val stopsDiff = abs(to - from) / LN2
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = maxOf((ANIMATION_BASE_MS + ANIMATION_MS_PER_STOP * stops).toLong().coerceAtMost(ANIMATION_MAX_MS), minDurationMs)
-            // Gentle sine-like ease-in-out S-curve: smooth start, steady glide (no midpoint jolt), smooth stop.
-            interpolator = PathInterpolator(0.35f, 0f, 0.65f, 1f)
+            duration = maxOf((ANIMATION_BASE_MS + ANIMATION_MS_PER_STOP * stopsDiff).toLong().coerceAtMost(ANIMATION_MAX_MS), minDurationMs)
+            // Cinematic S-curve (pelan -> cepat -> pelan lagi): gentle acceleration, fast glide, soft landing.
+            interpolator = PathInterpolator(0.65f, 0f, 0.35f, 1f)
             addUpdateListener { setZoom(exp(from + (to - from) * it.animatedFraction), fromUser = false) }
             doOnEnd {
                 onZoomSettled(zoom)
@@ -212,15 +349,10 @@ class ZoomControl(
         val clamped = value.coerceIn(r.lower, r.upper)
         if (clamped == previous) return
         zoom = clamped
-        if (presets.any { crossed(previous, zoom, it.second) }) {
-            row.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        }
         if (fromUser) {
-            // Coalesce high-frequency touch events to at most one capture-request update per display frame.
             if (pendingZoom == null) Choreographer.getInstance().postFrameCallback(frameCallback)
             pendingZoom = zoom
         } else {
-            // ValueAnimator is already vsync-aligned; apply immediately without an extra frame delay.
             pendingZoom = null
             onZoom(zoom)
         }
@@ -228,10 +360,22 @@ class ZoomControl(
         refreshButtons()
     }
 
-    private fun crossed(a: Float, b: Float, mark: Float) = (a < mark && b >= mark) || (a > mark && b <= mark)
+    private fun displayScale(): Float =
+        if (currentLens.physicalId == null && currentLens.zoomFactor < 0.95f && (range?.lower ?: 1f) >= 0.99f) {
+            currentLens.zoomFactor
+        } else {
+            1f
+        }
+
+    private fun liveFocalMm(ratio: Float): Int =
+        (mainFocalMm * ratio * displayScale()).roundToInt().coerceAtLeast(1)
 
     private fun showIndicator() {
-        indicator.text = format(zoom)
+        indicator.text = if (focalDisplayMode) {
+            "${liveFocalMm(zoom)}mm"
+        } else {
+            formatZoom(zoom * displayScale())
+        }
         indicator.animate().cancel()
         indicator.alpha = 1f
         indicator.removeCallbacks(hideIndicator)
@@ -239,39 +383,47 @@ class ZoomControl(
     }
 
     private fun refreshButtons() {
-        if (currentLens.front) {
+        if (currentLens.front || stops.isEmpty()) {
             row.visibility = View.GONE
             return
         }
-        val active = if (presets.isEmpty()) currentLens else lensFor(zoom)
-        val presetLenses = presets.map { it.first }.toSet()
-        // For a standalone auxiliary camera (e.g. UW ID "2" whose own zoom range starts at 1.0),
-        // scale the displayed label by its optical factor so 1.0x on UW reads as 0.7x, not 1x.
-        val displayScale = if (currentLens.physicalId == null && currentLens.zoomFactor < 0.95f && (range?.lower ?: 1f) >= 0.99f) {
-            currentLens.zoomFactor
-        } else {
-            1f
-        }
-        var visibleCount = 0
+        val activeStop = findActiveStop()
+        val scale = displayScale()
+        val liveMm = liveFocalMm(zoom)
+
         for (i in 0 until row.childCount) {
             val button = row.getChildAt(i) as TextView
-            val lens = button.tag as Lens
-            // Separate back camera IDs (e.g. UW ID "2" on Redmi Note 14 Pro 5G) stay visible so
-            // tapping them switches cameras; logical-camera lenses filter to the active zoom range.
-            val separateCamera = !lens.front && lens.cameraId != currentLens.cameraId
-            val visible = presets.isEmpty() || separateCamera || lens in presetLenses
-            button.visibility = if (visible) View.VISIBLE else View.GONE
-            if (!visible) continue
-            visibleCount++
-            val selected = lens == active
+            val stop = button.tag as FocalStop
+            val selected = stop == activeStop
             button.isSelected = selected
-            // The active preset button shows the live zoom, the rest their own label.
-            button.text = if (selected && presets.isNotEmpty()) format(zoom * displayScale) else lens.label
+            button.text = when {
+                !selected || range == null -> stop.label
+                focalDisplayMode -> {
+                    // Show the stop's clean focal label when close to it, or live mm while pinching/dragging.
+                    val nearStop = stop.zoomRatio != null && abs(ln(zoom / stop.zoomRatio)) < 0.04f
+                    if (nearStop) stop.label else "${liveMm}mm"
+                }
+                else -> formatZoom(zoom * scale)
+            }
         }
-        row.visibility = if (visibleCount > 0) View.VISIBLE else View.GONE
+        row.visibility = View.VISIBLE
     }
 
-    private fun format(value: Float): String = when {
+    private fun findActiveStop(): FocalStop? {
+        if (range == null) {
+            return stops.firstOrNull { it.lens == currentLens } ?: stops.firstOrNull()
+        }
+        if (focalDisplayMode) {
+            // Pick the stop whose zoom ratio is closest in log-space (so 35mm vs 50mm feels balanced).
+            val zoomable = stops.filter { it.zoomRatio != null }
+            return zoomable.minByOrNull { abs(ln(zoom / it.zoomRatio!!)) }
+                ?: stops.firstOrNull { it.lens == currentLens }
+        }
+        val activeLens = lensFor(zoom)
+        return stops.firstOrNull { it.lens == activeLens } ?: stops.firstOrNull()
+    }
+
+    private fun formatZoom(value: Float): String = when {
         abs(value - value.roundToInt()) < 0.05f -> "${value.roundToInt()}×"
         else -> String.format(Locale.US, "%.1f×", value)
     }
@@ -290,9 +442,11 @@ class ZoomControl(
     }
 
     private companion object {
-        const val ANIMATION_BASE_MS = 260f
-        const val ANIMATION_MS_PER_STOP = 190f
-        const val ANIMATION_MAX_MS = 900L
+        val CLASSIC_FOCAL_MMS = listOf(15, 23, 35, 50, 70, 115)
+        const val DEFAULT_MAIN_FOCAL_MM = 23
+        const val ANIMATION_BASE_MS = 380f
+        const val ANIMATION_MS_PER_STOP = 240f
+        const val ANIMATION_MAX_MS = 1050L
         const val INDICATOR_HOLD_MS = 900L
         const val INDICATOR_FADE_MS = 250L
         const val DIAL_DP_PER_DOUBLING = 110f

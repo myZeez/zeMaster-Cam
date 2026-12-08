@@ -8,6 +8,7 @@ import android.graphics.Outline
 import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraMetadata
 import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.os.Build
@@ -38,18 +39,26 @@ import com.zeez.zecam.camera.CameraController.Mode
 import com.zeez.zecam.camera.DeviceProfile
 import com.zeez.zecam.camera.ImageSaver
 import com.zeez.zecam.camera.Lens
+import com.zeez.zecam.camera.ManualSettings
 import com.zeez.zecam.camera.VideoRecorder
 import com.zeez.zecam.camera.VideoTelemetry
+import com.zeez.zecam.filter.PhotoFilter
+import com.zeez.zecam.filter.PhotoFilterLut
+import com.zeez.zecam.filter.PhotoFilterProcessor
+import com.zeez.zecam.filter.PhotoWatermark
+import kotlin.math.roundToInt
 import com.zeez.zecam.gl.DualZoomPipeline
 import com.zeez.zecam.gl.FramePipeline
 import com.zeez.zecam.gl.GyroStabilizer
 import com.zeez.zecam.gl.LensBlendPipeline
+import com.zeez.zecam.gl.PhotoFilterPipeline
 import com.zeez.zecam.databinding.ActivityMainBinding
 import com.zeez.zecam.hdr.ExifCopier
 import com.zeez.zecam.hdr.HdrMerger
 import com.zeez.zecam.hdr.MultiFrameDenoise
 import com.zeez.zecam.ui.GridOverlayView
 import com.zeez.zecam.ui.ManualControlsPanel
+import com.zeez.zecam.ui.PhotoFilterPanel
 import com.zeez.zecam.ui.ZoomControl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -68,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var saver: ImageSaver
     private lateinit var orientationListener: OrientationEventListener
     private lateinit var controlsPanel: ManualControlsPanel
+    private lateinit var filterPanel: PhotoFilterPanel
     private lateinit var zoomControl: ZoomControl
 
     private val profile = DeviceProfile.current
@@ -92,6 +102,10 @@ class MainActivity : AppCompatActivity() {
     // GPU path of the current video session (any kind), and the single-camera one when that's it.
     private var framePipeline: FramePipeline? = null
     private var pipeline: LensBlendPipeline? = null
+    private var photoFilterPipeline: PhotoFilterPipeline? = null
+    private var photoFilter = PhotoFilter.NONE
+    private var photoFilterStrength = 1f
+    private var watermarkStyle = PhotoWatermark.Style.CLASSIC
     // The HAL refused the dual-lens session this run; retry once after a brief HAL rest first.
     private var dualRefused = false
     private var dualRetried = false
@@ -110,6 +124,7 @@ class MainActivity : AppCompatActivity() {
     // Highest zoom the camera may be sent while zooming out from a prepared wider lens.
     private var zoomCeiling: Float? = null
     private var lastRecoveryMs = 0L
+    private var pendingHdrMerges = 0
 
     /** Multi-frame processing for photo mode; the toggle cycles through these in order. */
     private enum class Processing(val label: Int) {
@@ -158,7 +173,20 @@ class MainActivity : AppCompatActivity() {
         gyroStabilizer = GyroStabilizer(this)
         saver = ImageSaver(applicationContext)
         Log.d(TAG, "Active device profile: ${profile.id} (${profile.displayName}), lenses=${camera.lenses.map { "${it.key}:${it.cameraId}/${it.physicalId}@${it.label}" }}")
-        controlsPanel = ManualControlsPanel(binding) { camera.applySettings(it) }
+        val prefs = getPreferences(MODE_PRIVATE)
+        val savedNrMode = prefs.getInt(PREF_NR_MODE, ManualSettings.NR_AUTO)
+        val savedEdgeMode = prefs.getInt(PREF_EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+        controlsPanel = ManualControlsPanel(
+            binding = binding,
+            initialNrMode = savedNrMode,
+            initialEdgeMode = savedEdgeMode,
+            onProcessingSaved = { nrMode, edgeMode ->
+                prefs.edit {
+                    putInt(PREF_NR_MODE, nrMode)
+                    putInt(PREF_EDGE_MODE, edgeMode)
+                }
+            },
+        ) { camera.applySettings(it) }
         camera.deviceLostListener = ::onCameraLost
         camera.liveListener = { values ->
             controlsPanel.onLiveValues(values)
@@ -233,7 +261,6 @@ class MainActivity : AppCompatActivity() {
         binding.cameraSwitchButton.visibility = if (hasFrontAndBack) View.VISIBLE else View.INVISIBLE
         binding.cameraSwitchButton.setOnClickListener { toggleFrontBack() }
 
-        val prefs = getPreferences(MODE_PRIVATE)
         rawEnabled = prefs.getBoolean(PREF_RAW, profile.defaultRawEnabled)
         processing = Processing.entries.getOrNull(prefs.getInt(PREF_PROCESSING, 0)) ?: Processing.NONE
         preferredDualPair = prefs.getInt(PREF_DUAL_PAIR, 0).coerceIn(0, VIDEO_MODE_MAIN_60)
@@ -241,6 +268,39 @@ class MainActivity : AppCompatActivity() {
         horizonLockEnabled = prefs.getBoolean(PREF_HLOCK, false)
         gridMode = GridOverlayView.Mode.entries.getOrNull(prefs.getInt(PREF_GRID, 0)) ?: GridOverlayView.Mode.OFF
         binding.gridOverlay.mode = gridMode
+        photoFilter = PhotoFilter.fromPrefKey(prefs.getString(PREF_PHOTO_FILTER, null))
+        photoFilterStrength = prefs.getFloat(PREF_PHOTO_FILTER_STRENGTH, 1f).coerceIn(0f, 1f)
+        watermarkStyle = if (prefs.contains(PREF_WATERMARK_STYLE)) {
+            PhotoWatermark.Style.fromPrefKey(prefs.getString(PREF_WATERMARK_STYLE, null))
+        } else if (prefs.contains(PREF_WATERMARK) && !prefs.getBoolean(PREF_WATERMARK, true)) {
+            PhotoWatermark.Style.NONE
+        } else {
+            PhotoWatermark.Style.CLASSIC
+        }
+        filterPanel = PhotoFilterPanel(
+            binding = binding,
+            initialFilter = photoFilter,
+            initialStrength = photoFilterStrength,
+            onPackSelected = { pack ->
+                lifecycleScope.launch(Dispatchers.Default) { PhotoFilterLut.warmPack(pack) }
+            },
+        ) { filter, strength ->
+            photoFilter = filter
+            photoFilterStrength = strength
+            prefs.edit {
+                putString(PREF_PHOTO_FILTER, filter.prefKey)
+                putFloat(PREF_PHOTO_FILTER_STRENGTH, strength)
+            }
+            photoFilterPipeline?.setFilter(filter, strength)
+            updateModeUi()
+        }
+        controlsPanel.onSliderOpened = {
+            filterPanel.dismiss()
+            updateModeUi()
+        }
+        lifecycleScope.launch(Dispatchers.Default) {
+            PhotoFilterLut.warmPack(photoFilter.pack ?: PhotoFilter.Pack.CUSTOM)
+        }
         camera.videoHdrEnabled = videoHdrEnabled
         camera.videoStabilizationEnabled = prefs.getBoolean(PREF_EIS, true)
 
@@ -251,6 +311,19 @@ class MainActivity : AppCompatActivity() {
             }
             if (lensMode()) Toast.makeText(this, R.string.raw_zoom_off, Toast.LENGTH_SHORT).show()
         }
+        binding.filterToggle.setOnClickListener {
+            if (isBusy() || mode != Mode.PHOTO) return@setOnClickListener
+            controlsPanel.dismissSlider()
+            filterPanel.toggle()
+            updateModeUi()
+        }
+        binding.watermarkToggle.setOnClickListener {
+            if (isBusy() || mode != Mode.PHOTO) return@setOnClickListener
+            watermarkStyle = watermarkStyle.next()
+            prefs.edit { putString(PREF_WATERMARK_STYLE, watermarkStyle.prefKey) }
+            updateModeUi()
+            Toast.makeText(this, watermarkStyle.toastRes, Toast.LENGTH_SHORT).show()
+        }
         binding.gridToggle.setOnClickListener {
             gridMode = GridOverlayView.Mode.entries[(gridMode.ordinal + 1) % GridOverlayView.Mode.entries.size]
             binding.gridOverlay.mode = gridMode
@@ -259,11 +332,23 @@ class MainActivity : AppCompatActivity() {
         }
         binding.hdrToggle.setOnClickListener {
             if (mode == Mode.VIDEO) {
+                if (isBusy()) return@setOnClickListener
                 videoHdrEnabled = !videoHdrEnabled
                 camera.videoHdrEnabled = videoHdrEnabled
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, videoHdrEnabled) }
-                (framePipeline as? DualZoomPipeline)?.setHdrNrEnabled(videoHdrEnabled)
-                updateModeUi()
+                val gpu = framePipeline as? DualZoomPipeline
+                val blend = pipeline
+                if (gpu != null) {
+                    gpu.setHdrNrEnabled(videoHdrEnabled)
+                    updateModeUi()
+                } else if (blend != null) {
+                    blend.setHdrNrEnabled(videoHdrEnabled)
+                    updateModeUi()
+                } else {
+                    // Lightweight profile was on direct Camera2 video: spin up lightweight 5-tap GPU HDR.
+                    updateModeUi()
+                    restartCamera()
+                }
             } else {
                 changeCameraSetting {
                     processing = Processing.entries[(processing.ordinal + 1) % Processing.entries.size]
@@ -273,7 +358,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.fpsToggle.setOnClickListener {
             if (isBusy()) return@setOnClickListener
-            preferredDualPair = (preferredDualPair + 1) % 3
+            preferredDualPair = if (preferredDualPair == VIDEO_MODE_MAIN_60) VIDEO_MODE_UW_MAIN else VIDEO_MODE_MAIN_60
             prefs.edit { putInt(PREF_DUAL_PAIR, preferredDualPair) }
             // Switching into the dedicated 60fps mode enables HDR 60fps automatically.
             if (preferredDualPair == VIDEO_MODE_MAIN_60 && !videoHdrEnabled) {
@@ -281,19 +366,24 @@ class MainActivity : AppCompatActivity() {
                 camera.videoHdrEnabled = true
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, true) }
             }
-            // Start cleanly at 1x when switching between 0.6-1x, 1-5x, and 1x 60fps.
+            // Start cleanly at 1x when switching between 30p and 60p.
             currentZoom = 1f
             updateModeUi()
             // MediaTek HAL needs a brief rest after closing Device 0 before reconfiguring streams.
-            val restMs = if (preferredDualPair != VIDEO_MODE_MAIN_60) PHOTO_TO_VIDEO_REST_MS else 250L
+            val restMs = if (profile.dualZoomVideo && preferredDualPair != VIDEO_MODE_MAIN_60) {
+                PHOTO_TO_VIDEO_REST_MS
+            } else {
+                200L
+            }
             restartCamera(restMs)
         }
         binding.eisToggle.setOnClickListener {
             if (isBusy()) return@setOnClickListener
-            val dualGyroMode = mode == Mode.VIDEO && !currentLens.front &&
-                preferredDualPair != VIDEO_MODE_MAIN_60 && !horizonLockEnabled &&
-                framePipeline is DualZoomPipeline
-            if (dualGyroMode) {
+            val swGyroMode = mode == Mode.VIDEO && !currentLens.front && !horizonLockEnabled &&
+                framePipeline is DualZoomPipeline &&
+                ((profile.dualZoomVideo && preferredDualPair != VIDEO_MODE_MAIN_60) ||
+                    currentLens.cameraId in profile.noHwEisCameraIds)
+            if (swGyroMode) {
                 camera.videoStabilizationEnabled = !camera.videoStabilizationEnabled
                 prefs.edit { putBoolean(PREF_EIS, camera.videoStabilizationEnabled) }
                 applyStabilizerMode()
@@ -311,12 +401,21 @@ class MainActivity : AppCompatActivity() {
             prefs.edit { putBoolean(PREF_HLOCK, horizonLockEnabled) }
             if (horizonLockEnabled) {
                 currentZoom = 1f
+                // Horizon Lock is dedicated to the 1x main lens (switches off standalone 0.7x UW too).
+                val mainLens = camera.lenses.firstOrNull { it.key == "main" }
+                if (mainLens != null && !currentLens.front && currentLens.cameraId != mainLens.cameraId) {
+                    currentLens = mainLens
+                    prefs.edit { putString(PREF_LENS, mainLens.key) }
+                }
                 Toast.makeText(this, R.string.hlock_on_toast, Toast.LENGTH_SHORT).show()
             }
             updateModeUi()
             if (cameraStarted && mode == Mode.VIDEO && !currentLens.front) {
-                if (preferredDualPair == VIDEO_MODE_MAIN_60 && framePipeline is DualZoomPipeline) {
-                    // HDR 60p is already on single-stream Hardware EIS: toggle Horizon Lock instantly.
+                val alreadySingleMainGpu = (framePipeline is DualZoomPipeline || pipeline != null) &&
+                    (!profile.dualZoomVideo || preferredDualPair == VIDEO_MODE_MAIN_60) &&
+                    currentLens.key == "main"
+                if (alreadySingleMainGpu) {
+                    // Already on single-stream 1x GPU + Hardware EIS: toggle Horizon Lock instantly.
                     val range = if (horizonLockEnabled) android.util.Range(1f, 1f) else baseVideoZoomRange
                     if (horizonLockEnabled) {
                         camera.setZoom(1f)
@@ -327,15 +426,20 @@ class MainActivity : AppCompatActivity() {
                     }
                     applyStabilizerMode()
                 } else {
-                    // Dual-lens modes switch to single-stream 1x Hardware EIS for zero-jelly Horizon Lock.
-                    val restMs = if (horizonLockEnabled) 250L else PHOTO_TO_VIDEO_REST_MS
+                    val restMs = if (profile.dualZoomVideo) {
+                        if (horizonLockEnabled) 250L else PHOTO_TO_VIDEO_REST_MS
+                    } else {
+                        0L
+                    }
                     restartCamera(restMs)
                 }
             }
         }
 
         val savedLens = prefs.getString(PREF_LENS, null)
-        currentLens = camera.lenses.firstOrNull { it.key == savedLens } ?: camera.lenses.first()
+        currentLens = camera.lenses.firstOrNull { it.key == savedLens }
+            ?: camera.lenses.firstOrNull { it.key == "main" }
+            ?: camera.lenses.first()
         if (!currentLens.front) lastBackLens = currentLens
         zoomControl = ZoomControl(
             row = binding.lensRow,
@@ -406,11 +510,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyZoom(zoom: Float) {
-        pendingPairSwitch?.let { pending ->
+        val pending = pendingPairSwitch
+        if (pending != null) {
             val reached = if (pending.zoomingIn) zoom >= pending.triggerZoom else zoom <= pending.triggerZoom
             if (reached) {
                 pendingPairSwitch = null
                 usePair(pending.targetPair) {}
+            }
+        } else if (framePipeline is DualZoomPipeline && dualStops.size >= 3) {
+            // Flexible 1x hub for manual pinch/dial zooming across all 3 lenses (even mid-recording):
+            // Pair 0 (0.6x + 1x) swaps to Pair 1 (1x + 5x) as zoom rises past 1.15x;
+            // Pair 1 (1x + 5x) swaps back to Pair 0 (0.6x + 1x) when zooming below 1x.
+            val mainStop = dualStops[1].first
+            if (dualPair == 0 && zoom >= mainStop * DUAL_PINCH_UP_FACTOR) {
+                usePair(1) {}
+            } else if (dualPair == 1 && zoom < mainStop * PAIR_TOLERANCE) {
+                usePair(0) {}
             }
         }
         framePipeline?.setDisplayZoom(zoom)
@@ -420,58 +535,71 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Before a preset animation. The HAL only starts a lens switch once the zoom reaches that
-     * lens (1x, 5x) and then takes 0.2-0.4 s, so the new lens used to arrive after the animation.
+     * Flexible 1x dual-pair orchestrator for preset lens taps (0.6x / 1x / 5x):
+     *  - Within the active pair (0.6x <-> 1x on Pair 0, or 1x <-> 5x on Pair 1): both physical
+     *    lenses are already streaming live, so the transition starts in 0 ms with zero HAL stall.
+     *  - Crossing out of 1x into the other pair (e.g. 1x -> 5x or 0.6x -> 5x while on Pair 0,
+     *    or 5x -> 0.6x while on Pair 1): swaps the dormant partner in the background while 1x
+     *    continues zooming smoothly, so the target lens is already live & aligned before the blend.
      */
     private fun prepareZoom(from: Float, to: Float, start: (minDurationMs: Long) -> Unit) {
-        // Dual-lens video is locked to the user's chosen pair (0.6-1x or 1-5x), so both lenses
-        // are already live and zooming never pauses or switches pairs.
-        if (framePipeline is DualZoomPipeline) {
+        pendingPairSwitch = null
+        if (framePipeline !is DualZoomPipeline || dualStops.size < 3) {
             start(0L)
             return
         }
-        val blend = pipeline
-        if (blend != null && to > from && crossesLensSwitch(from, to)) {
-            // Zooming in onto another lens: send the camera straight to the target so the switch
-            // runs during the animation; the pipeline draws the animation from the frames meanwhile.
-            // Long enough that the new lens (up to ~0.8 s to start) is usually there on arrival.
-            leadTarget = to
-            leadLens = lensStops().lastOrNull { (stop, _) -> to >= stop * LENS_SWITCH_TOLERANCE }?.second
-            blend.beginLead()
-            camera.setZoom(to)
-            start(LEAD_MIN_ANIMATION_MS)
+        val mainStop = dualStops[1].first
+        val teleStop = dualStops[2].first
+
+        // Already streaming both lenses needed for this move -> 0 ms instant dual-stream blend!
+        if (dualPairCovers(from, to)) {
+            start(0L)
             return
         }
-        // Zooming out from a lens (5x tele, 1x main) to the wider one: have the HAL bring that one
-        // up first, so its start-up stall happens before the animation instead of in the middle.
-        val stops = lensStops()
-        val current = stops.indexOfLast { from >= it.first * LENS_SWITCH_TOLERANCE }
-        if (to < from && current > 0 && camera.zoom != null) {
-            val (stop, _) = stops[current]
-            // Only from (about) that lens's own zoom: from further in, the jump to it would show.
-            if (from <= stop * PREPARE_FROM_MAX_FACTOR && to < stop * LENS_SWITCH_TOLERANCE) {
-                val prepareZoom = stop * CameraController.PREPARE_ZOOM_FACTOR
-                zoomCeiling = prepareZoom
-                camera.prepareLens(stops[current - 1].second, prepareZoom, LENS_PREPARE_TIMEOUT_MS) { start(0L) }
-                return
+
+        if (to > from && dualPair == 0) {
+            // Pair 0 (0.6x + 1x) moving up toward 5x:
+            if (from >= mainStop * 0.96f) {
+                // Already on 1x: swap 0.6x -> 5x immediately while 1x zooms smoothly up to 4.6x.
+                usePair(1) {}
+                start(DUAL_IN_PAIR_SWITCH_MIN_MS)
+            } else {
+                // Starting on 0.6x -> 5x: glide 0.6x -> 1x live on Pair 0, then swap to Pair 1
+                // right after entering 1x (~1.08x) so 5x is live & aligned well before 4.6x.
+                pendingPairSwitch = PendingPairSwitch(
+                    targetPair = 1,
+                    triggerZoom = mainStop * DUAL_IN_SWITCH_FACTOR,
+                    zoomingIn = true,
+                )
+                start(DUAL_CROSS_PAIR_MIN_MS)
             }
+            return
         }
+
+        if (to < from && dualPair == 1) {
+            // Pair 1 (1x + 5x) moving down toward 0.6x:
+            if (from >= mainStop * 1.35f) {
+                // Starting on 5x (or > 1.35x) -> 0.6x: blend 5x -> 1x cleanly on Pair 1, then swap
+                // 5x -> 0.6x right at ~4.25x while 1x glides down to 1.0x so 0.6x is already live.
+                pendingPairSwitch = PendingPairSwitch(
+                    targetPair = 0,
+                    triggerZoom = minOf(from * 0.92f, teleStop * DUAL_OUT_SWITCH_FACTOR),
+                    zoomingIn = false,
+                )
+                start(DUAL_CROSS_PAIR_MIN_MS)
+            } else {
+                // Sitting at 1x on Pair 1 and tapping 0.6x: wake 0.6x while holding crisp 1x,
+                // then glide straight into 0.6x in one unbroken live motion.
+                usePair(0) { start(0L) }
+            }
+            return
+        }
+
         start(0L)
     }
 
-    /**
-     * Video: a preset animation across two lens switches (0.6x <-> 5x) stops at the lens between
-     * (1x), so each switch is a single neighbour step the HAL handles quickly, and a zoom-in onto
-     * the tele starts from a main-lens frame instead of an ultra-wide one zoomed 8x.
-     */
-    private fun zoomWaypoint(from: Float, to: Float): Float? {
-        // DualZoomPipeline glides straight across 1x in one continuous curve; only the single-camera
-        // fallback needs a waypoint between two HAL lens switches.
-        val stops = if (pipeline != null) lensStops() else return null
-        val between = stops.map { it.first }
-            .filter { it > minOf(from, to) * WAYPOINT_MARGIN && it < maxOf(from, to) / WAYPOINT_MARGIN }
-        return if (to > from) between.firstOrNull() else between.lastOrNull()
-    }
+    /** Continuous one-motion S-curve glide across all lenses without pausing at intermediate stops. */
+    private fun zoomWaypoint(from: Float, to: Float): Float? = null
 
     /** Back lenses by zoom: each lens's own zoom and its physical camera. */
     private fun lensStops(): List<Pair<Float, String>> {
@@ -517,6 +645,7 @@ class MainActivity : AppCompatActivity() {
         pairJob = lifecycleScope.launch {
             try {
                 val live = CompletableDeferred<Unit>()
+                gyroStabilizer.resetEisState()
                 zoomer.setPair(index) { live.complete(Unit) }
                 camera.switchDualPair(dualStreams(zoomer, index))
                 if (withTimeoutOrNull(PAIR_LIVE_TIMEOUT_MS) { live.await() } == null) {
@@ -749,6 +878,10 @@ class MainActivity : AppCompatActivity() {
             camera.hwVideoHdrRefused = true
             Log.w(TAG, "Hardware VHDR/AINR refused by HAL ($reason), falling back to GPU HDR+TNR")
         }
+        if (mode == Mode.VIDEO && camera.hfps60Requested) {
+            camera.hfpsRefused = true
+            Log.w(TAG, "MediaTek HFPS 60fps refused by HAL ($reason), falling back to 30fps")
+        }
         val now = SystemClock.elapsedRealtime()
         val canRetry = now - lastRecoveryMs > RECOVERY_COOLDOWN_MS
         Toast.makeText(
@@ -820,6 +953,14 @@ class MainActivity : AppCompatActivity() {
         binding.rawToggle.isSelected = rawEnabled
         // HDR/MFNR output a merged JPEG only, so RAW is greyed out while they're on.
         binding.rawToggle.alpha = if (processing != Processing.NONE) 0.35f else 1f
+        if (video) filterPanel.dismiss()
+        val filterActive = photoFilter != PhotoFilter.NONE && photoFilterStrength > 0.01f
+        binding.filterToggle.visibility = if (!video) View.VISIBLE else View.GONE
+        binding.filterToggle.isSelected = filterActive || filterPanel.isOpen
+        binding.filterToggle.setText(if (filterActive) photoFilter.labelRes else R.string.filter_chip)
+        binding.watermarkToggle.visibility = if (!video) View.VISIBLE else View.GONE
+        binding.watermarkToggle.isSelected = watermarkStyle != PhotoWatermark.Style.NONE
+        binding.watermarkToggle.setText(watermarkStyle.chipLabelRes)
         binding.gridToggle.setText(gridMode.labelRes)
         binding.gridToggle.isSelected = gridMode != GridOverlayView.Mode.OFF
         binding.hdrToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
@@ -830,9 +971,8 @@ class MainActivity : AppCompatActivity() {
             if (video && !currentLens.front && (profile.dualZoomVideo || profile.video60HdrMode)) View.VISIBLE else View.GONE
         binding.fpsToggle.setText(
             when (preferredDualPair) {
-                VIDEO_MODE_UW_MAIN -> R.string.pair_uw_main
-                VIDEO_MODE_MAIN_TELE -> R.string.pair_main_tele
-                else -> if (videoHdrEnabled) R.string.video_60_hdr else R.string.video_60_sdr
+                VIDEO_MODE_MAIN_60 -> if (videoHdrEnabled) R.string.video_60_hdr else R.string.video_60_sdr
+                else -> if (videoHdrEnabled) R.string.video_30_hdr else R.string.video_30_sdr
             },
         )
         binding.fpsToggle.isSelected = true
@@ -861,8 +1001,26 @@ class MainActivity : AppCompatActivity() {
                     preferredDualPair == VIDEO_MODE_MAIN_60
                 val wantHlock = profile.horizonLockSupported && mode == Mode.VIDEO && !currentLens.front &&
                     horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
-                val wantSingleMain = want60 || wantHlock
-                val reqFps = if (want60) CameraController.HIGH_VIDEO_FPS else CameraController.DEFAULT_VIDEO_FPS
+                val wantSwGyroForNoHwEis = mode == Mode.VIDEO && !currentLens.front &&
+                    currentLens.cameraId in profile.noHwEisCameraIds && camera.videoStabilizationEnabled
+                val wantLiteGpu = profile.lightweightGpuOnly && profile.gpuVideoPipeline &&
+                    mode == Mode.VIDEO && !currentLens.front &&
+                    (videoHdrEnabled || wantHlock || wantSwGyroForNoHwEis)
+                if (wantHlock && !currentLens.front && currentLens.key != "main") {
+                    camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
+                }
+                val wantMainDefault60 = profile.mainVideoTargetFps >= CameraController.HIGH_VIDEO_FPS &&
+                    mode == Mode.VIDEO && !currentLens.front && currentLens.key == "main"
+                // 30fps multi-lens video uses LensBlendPipeline (Hardware PREVIEW_STABILIZATION +
+                // optical-center alignment + smooth crossfade + Smart HDR + Horizon Lock), while
+                // 60fps / lightweight profiles use DualZoomPipeline single-stream.
+                val wantBlend30 = !profile.dualZoomVideo && !profile.lightweightGpuOnly &&
+                    profile.gpuVideoPipeline && mode == Mode.VIDEO && !currentLens.front && !want60
+                val wantSingleMain = want60 || wantLiteGpu || (wantHlock && !wantBlend30)
+                val reqFps = if (want60 || wantMainDefault60) CameraController.HIGH_VIDEO_FPS else CameraController.DEFAULT_VIDEO_FPS
+                // Xiaomi stock camera rule: HDR 60p and Horizon Lock use MediaTek Hardware
+                // PREVIEW_STABILIZATION with LENS_OPTICAL_STABILIZATION_MODE=OFF so the ISP runs
+                // native 1000 Hz OIS+EIS hardware fusion without OIS fighting EIS.
                 val info = camera.select(
                     currentLens,
                     lensMode(),
@@ -870,7 +1028,7 @@ class MainActivity : AppCompatActivity() {
                     reqFps,
                     if (wantHlock) 1f else currentZoom,
                     allowVendorVideo = !want60,
-                    preferPreviewEis = wantSingleMain,
+                    preferPreviewEis = wantSingleMain || wantBlend30 || (mode == Mode.VIDEO && !profile.dualZoomVideo),
                 )
                 updateModeUi()
                 controlsPanel.bind(camera.capabilities)
@@ -880,48 +1038,66 @@ class MainActivity : AppCompatActivity() {
 
                 // Back-camera video modes:
                 //  - Flagship profile (Xiaomi 15T Pro): dual physical streams @ 1080p30 + HDR 60p + 1x HLOCK
-                //  - Lightweight profile (Redmi Note 14 Pro 5G / Universal): direct Camera2 + Hardware OIS/EIS
+                //  - Lightweight profile (Redmi Note 14 Pro 5G): direct Camera2 in standard SDR video,
+                //    or lightweight 5-tap single-stream GPU pipeline when HDR, HLOCK, or UW Gyro EIS is on.
                 val stops = if (info.zoomRange != null) lensStops() else emptyList()
                 val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && mode == Mode.VIDEO &&
                     !currentLens.front && !wantSingleMain && !info.vendorVideo &&
                     info.videoFps == CameraController.DEFAULT_VIDEO_FPS && stops.size >= 2
                 val singleMainPipeline = profile.gpuVideoPipeline && wantSingleMain && mode == Mode.VIDEO &&
                     !currentLens.front && info.zoomRange != null
-                val selectedPair = preferredDualPair.coerceIn(0, (stops.size - 2).coerceAtLeast(0))
+                val initZoomForPair = if (wantHlock) 1f else (camera.zoom ?: 1f)
+                val selectedPair = if (stops.size >= 3 && initZoomForPair >= DUAL_IN_SWITCH_FACTOR) {
+                    1
+                } else {
+                    0
+                }
                 val rawZoomRange = info.zoomRange?.let { range ->
                     when {
-                        dual -> {
-                            val low = stops[selectedPair].first
-                            val high = if (selectedPair == 0) {
-                                minOf(range.upper, DUAL_PAIR0_MAX_ZOOM)
-                            } else {
-                                range.upper
-                            }
-                            android.util.Range(low, maxOf(low, high))
-                        }
-                        singleMainPipeline -> {
+                        dual -> range
+                        singleMainPipeline && want60 -> {
                             android.util.Range(1f, minOf(range.upper, SINGLE_60_MAX_ZOOM))
                         }
                         else -> range
                     }
                 }
                 baseVideoZoomRange = rawZoomRange
-                val hlockActive = wantHlock && singleMainPipeline
+                val hlockActive = wantHlock && (singleMainPipeline || wantBlend30)
                 val zoomRange = if (hlockActive) android.util.Range(1f, 1f) else rawZoomRange
                 if (hlockActive) currentZoom = 1f
                 zoomRange?.let { range -> camera.zoom?.let { camera.setZoom(it.coerceIn(range.lower, range.upper)) } }
-                zoomControl.configure(currentLens, zoomRange, camera.zoom) { lens ->
+                zoomControl.configure(
+                    lens = currentLens,
+                    zoomRange = zoomRange,
+                    currentZoom = camera.zoom,
+                    showFocalLengths = mode == Mode.PHOTO,
+                ) { lens ->
                     camera.presetZoom(lens, info.zoomRange ?: android.util.Range(1f, 1f))
                 }
 
                 val previewSize = if (mode == Mode.VIDEO) info.videoPreviewSize else info.previewSize
-                // Flagship profile routes back video through GPU; lightweight profile goes direct to TextureView + MediaRecorder.
-                val usePipeline = profile.gpuVideoPipeline && mode == Mode.VIDEO && !currentLens.front &&
-                    !info.vendorVideo && info.zoomRange != null
+                val sensorOrientation = camera.characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+                val uprightPreview = if (sensorOrientation % 180 == 0) {
+                    previewSize
+                } else {
+                    android.util.Size(previewSize.height, previewSize.width)
+                }
+                // Use GPU pipeline for dual-lens or on-demand single-stream HDR/HLOCK/Gyro-EIS; otherwise direct Camera2.
+                val usePipeline = mode == Mode.VIDEO && !currentLens.front && !info.vendorVideo &&
+                    info.zoomRange != null && (dual || singleMainPipeline || (!profile.lightweightGpuOnly && profile.gpuVideoPipeline))
+                val usePhotoFilterGl = mode == Mode.PHOTO
                 // Sensor sizes are landscape; the UI is locked to portrait. The camera rotates its
                 // own buffers for the preview, the pipeline draws an upright (portrait) one.
-                val bufferSize = if (usePipeline) android.util.Size(previewSize.height, previewSize.width) else previewSize
-                binding.viewFinder.setAspectRatio(previewSize.height, previewSize.width)
+                // On 2-core mid-range GPUs (lightweightGpuOnly), cap viewfinder buffer at 540x960
+                // for 1080p streams (4x fewer shaded preview pixels) and full 720x1280 for 720p60.
+                val bufferSize = when {
+                    usePipeline && profile.lightweightGpuOnly && previewSize.height > 720 ->
+                        android.util.Size((previewSize.height / 2).coerceAtLeast(360), (previewSize.width / 2).coerceAtLeast(640))
+                    usePipeline -> android.util.Size(previewSize.height, previewSize.width)
+                    usePhotoFilterGl -> uprightPreview
+                    else -> previewSize
+                }
+                binding.viewFinder.setAspectRatio(uprightPreview.width, uprightPreview.height)
                 val texture = binding.viewFinder.surfaceTexture ?: return@launch
                 previewBufferSize = bufferSize
                 texture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
@@ -932,12 +1108,13 @@ class MainActivity : AppCompatActivity() {
                 // HAL doesn't expect gets rounded (here to 4:3), which the vendor camera aborts on.
                 texture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
                 if (mode == Mode.VIDEO) {
+                    val portraitAspect = uprightPreview.width.toFloat() / uprightPreview.height.coerceAtLeast(1).toFloat()
+                    gyroStabilizer.setOpticalIntrinsics(camera.opticalFocalV1x, portraitAspect)
                     val recorder = videoRecorder?.takeIf { it.size == info.videoSize && it.fps == info.videoFps }
                         ?: VideoRecorder(applicationContext, info.videoSize, info.videoFps).also {
                             videoRecorder?.release()
                             videoRecorder = it
                         }
-                    val sensorOrientation = camera.characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
                     if (dual) {
                         dualStops = stops
                         telemetry.targetFps = info.videoFps
@@ -952,6 +1129,11 @@ class MainActivity : AppCompatActivity() {
                             onHdrEvRequest = camera::setHdrAutoEvStops,
                         )
                         framePipeline = zoomer
+                        // Set OIS=OFF before starting dual session so 400 Hz 3D Quaternion EIS sees 1:1 motion.
+                        camera.updateSoftwareGyroEis(
+                            active = camera.videoStabilizationEnabled && !hlockActive && gyroStabilizer.isAvailable,
+                            resubmit = false,
+                        )
                         applyStabilizerMode()
                         zoomer.start(surface, bufferSize)
                         val zoom = if (hlockActive) 1f else (camera.zoom ?: stops[selectedPair].first)
@@ -963,17 +1145,28 @@ class MainActivity : AppCompatActivity() {
                         camera.startDualVideoSession(dualStreams(zoomer, dualPair))
                     } else if (singleMainPipeline) {
                         telemetry.targetFps = info.videoFps
+                        val singleBaseStop = if (currentLens.physicalId == null && currentLens.zoomFactor < 0.95f && (info.zoomRange?.lower ?: 1f) >= 0.99f) {
+                            currentLens.zoomFactor
+                        } else {
+                            1f
+                        }
                         val zoomer = DualZoomPipeline(
                             info.videoSize,
                             info.videoSize,
                             sensorOrientation,
-                            stops = listOf(1f),
+                            stops = listOf(singleBaseStop),
                             targetFps = info.videoFps,
+                            forceFastTnr = profile.lightweightGpuOnly,
+                            singleHasOis = info.stabilization.optical,
                             telemetry = telemetry,
                             gyroStabilizer = gyroStabilizer,
                             onHdrEvRequest = camera::setHdrAutoEvStops,
                         )
                         framePipeline = zoomer
+                        camera.updateSoftwareGyroEis(
+                            active = wantSwGyroForNoHwEis && !hlockActive && gyroStabilizer.isAvailable,
+                            resubmit = false,
+                        )
                         applyStabilizerMode()
                         zoomer.start(surface, bufferSize)
                         zoomer.setDisplayZoom(if (hlockActive) 1f else (camera.zoom ?: 1f))
@@ -981,12 +1174,21 @@ class MainActivity : AppCompatActivity() {
                         camera.faceListener = zoomer::onFaceDetected
                         camera.startPipelineVideoSession(zoomer.surface(0))
                     } else if (usePipeline) {
-                        gyroStabilizer.setMode(GyroStabilizer.Mode.OFF)
-                        val blend = LensBlendPipeline(info.videoSize, sensorOrientation).also {
+                        telemetry.targetFps = info.videoFps
+                        val blend = LensBlendPipeline(
+                            streamSize = info.videoSize,
+                            sensorOrientation = sensorOrientation,
+                            mainPhysicalId = camera.mainPhysicalId,
+                            telemetry = telemetry,
+                            gyroStabilizer = gyroStabilizer,
+                            onHdrEvRequest = camera::setHdrAutoEvStops,
+                        ).also {
                             pipeline = it
                             framePipeline = it
                         }
+                        applyStabilizerMode()
                         blend.start(surface, bufferSize)
+                        blend.setHdrNrEnabled(videoHdrEnabled)
                         camera.zoom?.let(blend::setDisplayZoom)
                         camera.frameInfoListener = blend::onFrameInfo
                         camera.startPipelineVideoSession(blend.inputSurface)
@@ -995,7 +1197,10 @@ class MainActivity : AppCompatActivity() {
                         camera.startVideoSession(surface, recorder.surface)
                     }
                 } else {
-                    camera.startPhotoSession(surface)
+                    val filterGl = PhotoFilterPipeline(previewSize)
+                    photoFilterPipeline = filterGl
+                    filterGl.start(surface, bufferSize, photoFilter, photoFilterStrength)
+                    camera.startPhotoSession(filterGl.inputSurface)
                 }
                 awaitingFirstFrame = true
                 if (dual) dualRetried = false
@@ -1013,7 +1218,14 @@ class MainActivity : AppCompatActivity() {
                     currentLens = mainLens
                     currentZoom = null
                     getPreferences(MODE_PRIVATE).edit { putString(PREF_LENS, mainLens.key) }
-                    restartCamera()
+                    restartCamera(RECOVERY_DELAY_MS)
+                    return@launch
+                }
+                // If MediaTek HFPS 60fps vendor session key was refused, fall back cleanly to 30fps.
+                if (mode == Mode.VIDEO && camera.hfps60Requested) {
+                    camera.hfpsRefused = true
+                    Log.w(TAG, "MediaTek HFPS 60fps session refused, retrying at 30fps")
+                    restartCamera(RECOVERY_DELAY_MS)
                     return@launch
                 }
                 // If hardware VHDR/AINR vendor session keys were refused, disable them and retry once
@@ -1051,32 +1263,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyStabilizerMode() {
-        val isGpuVideo = mode == Mode.VIDEO && !currentLens.front && framePipeline is DualZoomPipeline
+        val isGpuVideo = mode == Mode.VIDEO && !currentLens.front &&
+            (framePipeline is DualZoomPipeline || framePipeline is LensBlendPipeline)
         if (!isGpuVideo) {
             gyroStabilizer.setMode(GyroStabilizer.Mode.OFF)
             telemetry.eisTag = if (cameraStarted && camera.info.stabilization.electronic) "HW" else "OFF"
             return
         }
-        val is60 = preferredDualPair == VIDEO_MODE_MAIN_60
-        val hlock = horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
+        val is60 = profile.video60HdrMode && preferredDualPair == VIDEO_MODE_MAIN_60
+        val hlock = profile.horizonLockSupported && horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
         val eisOn = camera.videoStabilizationEnabled
-        val hwEis = (is60 || hlock) && cameraStarted && camera.info.stabilization.electronic
+        val noHwEis = currentLens.cameraId in profile.noHwEisCameraIds
+        val hwEis = !noHwEis && cameraStarted && camera.info.stabilization.electronic &&
+            (is60 || hlock || !profile.dualZoomVideo)
         when {
             hlock -> {
-                // Horizon Lock always runs on single-stream 1x with MediaTek Hardware EIS;
-                // GyroStabilizer adds pure zero-jelly 360-degree roll lock on top.
+                // Horizon Lock runs on single-stream 1x with Hardware EIS (OIS=OFF in HAL); GyroStabilizer adds pure 360-deg roll lock.
+                camera.updateSoftwareGyroEis(false)
                 gyroStabilizer.setMode(GyroStabilizer.Mode.HORIZON_LOCK_ONLY)
                 telemetry.eisTag = if (hwEis) "HLOCK+HW" else "HLOCK"
             }
-            is60 -> {
+            hwEis -> {
+                camera.updateSoftwareGyroEis(false)
                 gyroStabilizer.setMode(GyroStabilizer.Mode.OFF)
-                telemetry.eisTag = if (hwEis) "HW" else "OFF"
+                telemetry.eisTag = "HW"
             }
             eisOn && gyroStabilizer.isAvailable -> {
+                camera.updateSoftwareGyroEis(true)
                 gyroStabilizer.setMode(GyroStabilizer.Mode.EIS)
                 telemetry.eisTag = "GYRO"
             }
             else -> {
+                camera.updateSoftwareGyroEis(false)
                 gyroStabilizer.setMode(GyroStabilizer.Mode.OFF)
                 telemetry.eisTag = "OFF"
             }
@@ -1103,20 +1321,116 @@ class MainActivity : AppCompatActivity() {
         framePipeline?.release()
         framePipeline = null
         pipeline = null
+        photoFilterPipeline?.release()
+        photoFilterPipeline = null
         previewSurface?.release()
         previewSurface = null
+    }
+
+    private fun effectiveFocal35mm(): Int? {
+        if (currentLens.front) return currentLens.equivalentFocalMm.takeIf { it > 0 }
+        val zoom = camera.zoom
+        val mainFocal = camera.lenses.firstOrNull { it.key == "main" }?.equivalentFocalMm
+            ?: currentLens.equivalentFocalMm
+        val mm = if (zoom != null && mainFocal > 0) {
+            (mainFocal * zoom).roundToInt()
+        } else {
+            currentLens.equivalentFocalMm
+        }
+        return mm.takeIf { it > 0 }
+    }
+
+    private fun buildWatermarkMeta(
+        style: PhotoWatermark.Style,
+        filter: PhotoFilter,
+        modeTag: String? = null,
+    ): PhotoWatermark.ShotMeta {
+        val deviceLabel = if (profile.id != DeviceProfile.Id.UNIVERSAL) {
+            profile.displayName
+        } else {
+            Build.MODEL.ifBlank { "Android" }
+        }
+        val aperture = runCatching {
+            camera.characteristics.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull()
+        }.getOrNull()
+        return PhotoWatermark.ShotMeta(
+            style = style,
+            filter = filter,
+            deviceName = deviceLabel,
+            focal35mmFallback = effectiveFocal35mm(),
+            apertureFallback = aperture,
+            modeTag = modeTag,
+        )
+    }
+
+    private suspend fun finalizePhotoJpeg(
+        jpeg: ByteArray,
+        exifSourceJpeg: ByteArray,
+        filter: PhotoFilter,
+        strength: Float,
+        watermarkMeta: PhotoWatermark.ShotMeta,
+        baseDescription: String? = null,
+        needsExifCopyWhenUnmodified: Boolean = false,
+        alreadyUpright: Boolean = false,
+    ): ByteArray {
+        var current = jpeg
+        val applyFilter = filter != PhotoFilter.NONE && strength > 0.01f
+        val watermarkOn = watermarkMeta.style != PhotoWatermark.Style.NONE
+        if (applyFilter) {
+            current = PhotoFilterProcessor.apply(
+                jpeg = current,
+                filter = filter,
+                intensity = strength,
+                scratchDir = cacheDir,
+                exifSourceJpeg = exifSourceJpeg,
+                baseDescription = baseDescription,
+            )
+        }
+        if (watermarkOn) {
+            val desc = buildString {
+                if (!baseDescription.isNullOrBlank()) append(baseDescription)
+                if (applyFilter) {
+                    if (isNotEmpty()) append(" · ")
+                    append("Filter ${filter.description}")
+                }
+            }.ifBlank { null }
+            return PhotoWatermark.apply(
+                jpeg = current,
+                meta = watermarkMeta,
+                scratchDir = cacheDir,
+                exifSourceJpeg = exifSourceJpeg,
+                baseDescription = desc,
+                alreadyUpright = alreadyUpright,
+            )
+        }
+        if (!applyFilter && needsExifCopyWhenUnmodified) {
+            return withContext(Dispatchers.IO) {
+                ExifCopier.copy(exifSourceJpeg, current, cacheDir, baseDescription ?: "zeMaster")
+            }
+        }
+        return current
     }
 
     private fun takePhoto() {
         binding.shutterButton.isEnabled = false
         flashViewfinder()
+        val activeFilter = photoFilter
+        val activeStrength = photoFilterStrength
+        val wmMeta = buildWatermarkMeta(watermarkStyle, activeFilter)
         captureJob = lifecycleScope.launch {
             try {
                 val withRaw = rawEnabled && camera.info.rawSize != null
                 val output = camera.capture(deviceOrientation, withRaw)
                 val baseName = ImageSaver.newBaseName()
                 val savedUri = try {
-                    saver.saveJpeg(output.jpeg, baseName)
+                    val jpegToSave = finalizePhotoJpeg(
+                        jpeg = output.jpeg,
+                        exifSourceJpeg = output.jpeg,
+                        filter = activeFilter,
+                        strength = activeStrength,
+                        watermarkMeta = wmMeta,
+                    )
+                    saver.saveJpeg(jpegToSave, baseName)
                 } catch (e: Throwable) {
                     output.raw?.close()
                     throw e
@@ -1143,33 +1457,28 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun takeHdrPhoto(look: HdrMerger.Look) {
+        if (pendingHdrMerges >= MAX_PENDING_HDR_MERGES) return
         binding.shutterButton.isEnabled = false
         setModeSwitchEnabled(false)
         flashViewfinder()
         showStatus(R.string.hdr_capturing)
+        val activeFilter = photoFilter
+        val activeStrength = photoFilterStrength
+        val wmTag = if (look == HdrMerger.Look.BRIGHT) "HDR+" else "HDR"
+        val wmMeta = buildWatermarkMeta(watermarkStyle, activeFilter, modeTag = wmTag)
         captureJob = lifecycleScope.launch {
+            val frames: List<ByteArray>
             try {
                 // Cap shutter at 1/30 s so moving subjects stay crisp across the bracket frames.
-                val frames = camera.captureBracket(
+                frames = camera.captureBracket(
                     deviceOrientation,
                     look.evSteps,
                     maxShutterNs = HDR_MAX_SHUTTER_NS,
                 )
-                val baseName = ImageSaver.newBaseName()
-                val reference = look.evSteps.indexOf(0f)
-
-                showStatus(R.string.hdr_processing)
-                val start = SystemClock.elapsedRealtime()
-                val merged = HdrMerger.merge(frames, reference, look)
-                val description = "HDR ${look.name.lowercase()}, EV " + look.evSteps.joinToString("/") { "%+.0f".format(it) }
-                val withExif = withContext(Dispatchers.IO) {
-                    ExifCopier.copy(frames[reference], merged, cacheDir, description)
-                }
-                val hdrUri = saver.saveJpeg(withExif, baseName + "_HDR")
-                onMediaSaved(hdrUri, "image/jpeg")
-                val seconds = (SystemClock.elapsedRealtime() - start) / 1000f
-                Toast.makeText(this@MainActivity, getString(R.string.hdr_saved, seconds), Toast.LENGTH_SHORT).show()
             } catch (e: CancellationException) {
+                if (pendingHdrMerges == 0) binding.statusText.visibility = View.GONE
+                binding.shutterButton.isEnabled = cameraStarted
+                setModeSwitchEnabled(true)
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "HDR gagal", e)
@@ -1178,10 +1487,54 @@ class MainActivity : AppCompatActivity() {
                     getString(R.string.photo_failed, e.message),
                     Toast.LENGTH_LONG,
                 ).show()
-            } finally {
-                binding.statusText.visibility = View.GONE
+                if (pendingHdrMerges == 0) binding.statusText.visibility = View.GONE
                 binding.shutterButton.isEnabled = cameraStarted
                 setModeSwitchEnabled(true)
+                return@launch
+            }
+
+            // Camera hardware is free right after the ~150 ms bracket finishes: unlock shutter
+            // immediately and complete the fast multi-res Mertens merge asynchronously.
+            val baseName = ImageSaver.newBaseName()
+            val reference = look.evSteps.indexOf(0f)
+            pendingHdrMerges++
+            showStatus(R.string.hdr_processing)
+            binding.shutterButton.isEnabled = cameraStarted && pendingHdrMerges < MAX_PENDING_HDR_MERGES
+            setModeSwitchEnabled(true)
+
+            lifecycleScope.launch {
+                try {
+                    val start = SystemClock.elapsedRealtime()
+                    val merged = HdrMerger.merge(frames, reference, look)
+                    val description = "HDR ${look.name.lowercase()}, EV " + look.evSteps.joinToString("/") { "%+.0f".format(it) }
+                    val withExif = finalizePhotoJpeg(
+                        jpeg = merged,
+                        exifSourceJpeg = frames[reference],
+                        filter = activeFilter,
+                        strength = activeStrength,
+                        watermarkMeta = wmMeta,
+                        baseDescription = description,
+                        needsExifCopyWhenUnmodified = true,
+                        alreadyUpright = true,
+                    )
+                    val hdrUri = saver.saveJpeg(withExif, baseName + "_HDR")
+                    onMediaSaved(hdrUri, "image/jpeg")
+                    val seconds = (SystemClock.elapsedRealtime() - start) / 1000f
+                    Toast.makeText(this@MainActivity, getString(R.string.hdr_saved, seconds), Toast.LENGTH_SHORT).show()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "HDR gagal", e)
+                    Toast.makeText(
+                        this@MainActivity,
+                        getString(R.string.photo_failed, e.message),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                } finally {
+                    pendingHdrMerges = (pendingHdrMerges - 1).coerceAtLeast(0)
+                    if (pendingHdrMerges == 0) binding.statusText.visibility = View.GONE
+                    binding.shutterButton.isEnabled = cameraStarted
+                }
             }
         }
     }
@@ -1191,6 +1544,9 @@ class MainActivity : AppCompatActivity() {
         setModeSwitchEnabled(false)
         flashViewfinder()
         showStatus(R.string.mfnr_capturing)
+        val activeFilter = photoFilter
+        val activeStrength = photoFilterStrength
+        val wmMeta = buildWatermarkMeta(watermarkStyle, activeFilter, modeTag = "MFNR")
         captureJob = lifecycleScope.launch {
             try {
                 // The ISP's own noise reduction and sharpening are off: they smear the fine detail
@@ -1208,9 +1564,16 @@ class MainActivity : AppCompatActivity() {
                 val start = SystemClock.elapsedRealtime()
                 val result = MultiFrameDenoise.merge(frames, reference)
                 val description = "Multi-frame noise reduction, ${result.framesUsed}/$MFNR_FRAMES frames"
-                val withExif = withContext(Dispatchers.IO) {
-                    ExifCopier.copy(frames[reference], result.jpeg, cacheDir, description)
-                }
+                val withExif = finalizePhotoJpeg(
+                    jpeg = result.jpeg,
+                    exifSourceJpeg = frames[reference],
+                    filter = activeFilter,
+                    strength = activeStrength,
+                    watermarkMeta = wmMeta,
+                    baseDescription = description,
+                    needsExifCopyWhenUnmodified = true,
+                    alreadyUpright = true,
+                )
                 val mfnrUri = saver.saveJpeg(withExif, ImageSaver.newBaseName() + "_MFNR")
                 onMediaSaved(mfnrUri, "image/jpeg")
                 val seconds = (SystemClock.elapsedRealtime() - start) / 1000f
@@ -1320,6 +1683,12 @@ class MainActivity : AppCompatActivity() {
         const val PREF_EIS = "video_eis"
         const val PREF_HLOCK = "video_hlock"
         const val PREF_GRID = "grid_mode"
+        const val PREF_PHOTO_FILTER = "photo_filter"
+        const val PREF_PHOTO_FILTER_STRENGTH = "photo_filter_strength"
+        const val PREF_WATERMARK = "photo_watermark"
+        const val PREF_WATERMARK_STYLE = "photo_watermark_style"
+        const val PREF_NR_MODE = "nr_mode"
+        const val PREF_EDGE_MODE = "edge_mode"
         const val VIDEO_MODE_UW_MAIN = 0
         const val VIDEO_MODE_MAIN_TELE = 1
         const val VIDEO_MODE_MAIN_60 = 2
@@ -1328,6 +1697,7 @@ class MainActivity : AppCompatActivity() {
         // Keeps each handheld frame sharp; brighter scenes simply use their metered shutter.
         const val MFNR_MAX_SHUTTER_NS = 33_333_333L
         const val HDR_MAX_SHUTTER_NS = 33_333_333L
+        const val MAX_PENDING_HDR_MERGES = 2
         // Upper digital zoom limit for the 0.6-1x pair (keeps 5x preset outside this pair).
         const val DUAL_PAIR0_MAX_ZOOM = 3f
         // Measured: a lens takes ~0.6 s to start after it is asked for.
@@ -1342,12 +1712,14 @@ class MainActivity : AppCompatActivity() {
         // A zoom this close to a lens's stop counts as that stop when picking the lens pair.
         const val PAIR_TOLERANCE = 0.99f
         const val DUAL_BOUNDARY_TOLERANCE = 1.12f
-        // 0.6x -> 5x: swap 0.6x out for 5x right after entering 1x (~1.1x).
-        const val DUAL_IN_SWITCH_FACTOR = 1.1f
-        // 5x -> 0.6x: swap 5x out for 0.6x right after Tele fades out (~4.5x).
-        const val DUAL_OUT_SWITCH_FACTOR = 0.90f
+        // 0.6x -> 5x: swap 0.6x out for 5x right after entering 1x (~1.08x).
+        const val DUAL_IN_SWITCH_FACTOR = 1.08f
+        // Manual pinch/dial above 1.15x while in Pair 0 automatically activates Pair 1 (1x + 5x).
+        const val DUAL_PINCH_UP_FACTOR = 1.15f
+        // 5x -> 0.6x: swap 5x out for 0.6x right after Tele fades out onto 1x (~4.25x).
+        const val DUAL_OUT_SWITCH_FACTOR = 0.85f
         const val DUAL_IN_PAIR_SWITCH_MIN_MS = 950L
-        const val DUAL_CROSS_PAIR_MIN_MS = 1050L
+        const val DUAL_CROSS_PAIR_MIN_MS = 1250L
         const val PAIR_LIVE_TIMEOUT_MS = 1500L
         const val PHOTO_TO_VIDEO_REST_MS = 380L
         const val LOGICAL_TO_DUAL_REST_MS = 500L

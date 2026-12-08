@@ -2,6 +2,7 @@ package com.zeez.zecam.gl
 
 import android.graphics.Bitmap
 import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLUtils
 import android.os.Handler
@@ -53,6 +54,8 @@ class DualZoomPipeline(
     private val sensorOrientation: Int,
     private val stops: List<Float>,
     private val targetFps: Int = 30,
+    private val forceFastTnr: Boolean = false,
+    private val singleHasOis: Boolean = true,
     private val telemetry: VideoTelemetry? = null,
     private val gyroStabilizer: GyroStabilizer? = null,
     private val onHdrEvRequest: ((Float) -> Unit)? = null,
@@ -61,7 +64,11 @@ class DualZoomPipeline(
     private val encodeIntervalNs = 1_000_000_000L / targetFps.coerceAtLeast(1)
     private val encodeSlackNs = if (targetFps >= 60) 3_000_000L else 6_000_000L
     private val stallNs = if (targetFps >= 60) 24_000_000L else 45_000_000L
-    private val fastTnrMode = targetFps >= 60
+    private val fastTnrMode = targetFps >= 60 || forceFastTnr
+    // On 2-core mid-range GPUs (e.g. Mali-G615 MC2), rely on MediaTek hardware ISP 3DNR and
+    // shade straight from the camera OES texture in ONE pass (skips OesCopy + GPU TNR FBOs:
+    // ~4.5x faster, ~5x less memory bandwidth, stays cool & locked at 60.0 fps).
+    private val directOesMode = forceFastTnr && stops.size <= 1
     // Urgent display priority keeps the render loop on the big CPU cores (e.g. Dimensity 9400).
     private val thread = HandlerThread("DualZoomGL", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -102,6 +109,11 @@ class DualZoomPipeline(
     private var heldWideStop = 0f
     private var lateWideGlideStartNs = 0L
     private var lateWideGlideFrom = 0f
+    // Preserves 1x main lens scale continuity across a live Pair 1 (1x+5x) -> Pair 0 (0.6x+1x)
+    // handoff during 5x -> 0.6x zoom-out so there is zero scale pop at the swap point.
+    private var lastPair1AnchorScale = 1f
+    private var pair0CarryScale = 1f
+    private var pair0CarryFromZoom = 1f
 
     private var previewEgl: EGLSurface? = null
     private var previewSize = Size(1, 1)
@@ -135,6 +147,7 @@ class DualZoomPipeline(
     private var hdrUPrevLoc = -1
     private var hdrUHasPrevLoc = -1
     private var hdrUFastModeLoc = -1
+    private var hdrUNoiseStrengthLoc = -1
     private var illumProgram = 0
     private var illumAPosLoc = -1
     private var illumUTexLoc = -1
@@ -143,6 +156,7 @@ class DualZoomPipeline(
     private var blitProgram = 0
     private var blitAPosLoc = -1
     private var blitUTexLoc = -1
+    private var blitUTexMatrixLoc = -1
     private var blitUIllumLoc = -1
     private var blitUOutLoc = -1
     private var blitUHudLoc = -1
@@ -153,15 +167,14 @@ class DualZoomPipeline(
     private var blitUHiCompressLoc = -1
     private var blitUFaceRectLoc = -1
     private var blitUFaceWeightLoc = -1
-    private var blitUEisShiftStartLoc = -1
-    private var blitUEisShiftEndLoc = -1
-    private var blitUEisRotStartLoc = -1
-    private var blitUEisRotEndLoc = -1
+    private var blitUEisMatStartLoc = -1
+    private var blitUEisMatEndLoc = -1
+    private var blitUEisFocalLoc = -1
     private var blitUEisScaleLoc = -1
-    private var blitUEisAspectLoc = -1
-    private val eisSample = floatArrayOf(0f, 0f, 0f, 0f, 1f, 0f, 1f, 0f, 1f)
+    private val eisMatStart = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+    private val eisMatEnd = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+    private val eisParams = floatArrayOf(1f, 1.1694f, 0.6578f) // [cropScale, focalU, focalV]
     private val readoutNs = if (targetFps >= 60) 6_000_000L else 10_000_000L
-    private val uprightAspect = uprightOutputSize.width.toFloat() / uprightOutputSize.height.coerceAtLeast(1).toFloat()
     private var hudTexture = 0
     private val hudBitmap = Bitmap.createBitmap(VideoTelemetry.HUD_W, VideoTelemetry.HUD_H, Bitmap.Config.ARGB_8888)
     private var lastHudUploadNs = 0L
@@ -188,6 +201,7 @@ class DualZoomPipeline(
     private val lumaHist = IntArray(256)
     private val lumaInFlight = AtomicBoolean(false)
     private var lumaFrameCounter = 0L
+    private var recordPreviewParity = false
 
     private val sensorMat3 = toSensorMat3(sensorOrientation)
     // Index of the 1x main lens in [stops]: both 0.6x (wide) and 5x (tele) are centered onto it.
@@ -244,11 +258,11 @@ class DualZoomPipeline(
         val zoomMoved = displayZoom != renderedZoom
         val lateFading = lateTeleFadePair >= 0 && now - lateTeleFadeStartNs < LATE_TELE_FADE_NS
         val lateGliding = lateWideGlideStartNs != 0L
-        val stalled = now - lastWideWallNs > stallNs
+        val stalled = isDual && now - lastWideWallNs > stallNs
         if (lastOutNs != 0L && (zoomMoved || lateFading || lateGliding || (encoderEgl != null && stalled))) {
             render(fromCamera = false, preview = zoomMoved || lateFading || lateGliding)
         }
-        if (displayZoom != renderedZoom || lateFading || lateWideGlideStartNs != 0L || encoderEgl != null) {
+        if (displayZoom != renderedZoom || lateFading || lateWideGlideStartNs != 0L || (isDual && encoderEgl != null)) {
             choreographer.postFrameCallback(tick)
         } else {
             tickScheduled.set(false)
@@ -294,12 +308,15 @@ class DualZoomPipeline(
         uTeleMixLoc = GLES30.glGetUniformLocation(compositeProgram, "uTeleMix")
         uOutLoc = GLES30.glGetUniformLocation(compositeProgram, "uOut")
 
-        hdrTnrProgram = glProgram(QUAD_VERTEX, HDR_TNR_FRAGMENT)
-        hdrAPosLoc = GLES30.glGetAttribLocation(hdrTnrProgram, "aPos")
-        hdrUCurLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uCur")
-        hdrUPrevLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uPrev")
-        hdrUHasPrevLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uHasPrev")
-        hdrUFastModeLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uFastMode")
+        if (!directOesMode) {
+            hdrTnrProgram = glProgram(QUAD_VERTEX, HDR_TNR_FRAGMENT)
+            hdrAPosLoc = GLES30.glGetAttribLocation(hdrTnrProgram, "aPos")
+            hdrUCurLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uCur")
+            hdrUPrevLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uPrev")
+            hdrUHasPrevLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uHasPrev")
+            hdrUFastModeLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uFastMode")
+            hdrUNoiseStrengthLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uNoiseStrength")
+        }
 
         illumProgram = glProgram(QUAD_VERTEX, ILLUM_BLUR_FRAGMENT)
         illumAPosLoc = GLES30.glGetAttribLocation(illumProgram, "aPos")
@@ -307,9 +324,10 @@ class DualZoomPipeline(
         illumUDirLoc = GLES30.glGetUniformLocation(illumProgram, "uDir")
         illumULumaPassLoc = GLES30.glGetUniformLocation(illumProgram, "uLumaPass")
 
-        blitProgram = glProgram(QUAD_VERTEX, BLIT_HUD_FRAGMENT)
+        blitProgram = glProgram(QUAD_VERTEX, if (directOesMode) BLIT_OES_HDR_FRAGMENT else BLIT_HUD_FRAGMENT)
         blitAPosLoc = GLES30.glGetAttribLocation(blitProgram, "aPos")
         blitUTexLoc = GLES30.glGetUniformLocation(blitProgram, "uTex")
+        blitUTexMatrixLoc = GLES30.glGetUniformLocation(blitProgram, "uTexMatrix")
         blitUIllumLoc = GLES30.glGetUniformLocation(blitProgram, "uIllum")
         blitUOutLoc = GLES30.glGetUniformLocation(blitProgram, "uOut")
         blitUHudLoc = GLES30.glGetUniformLocation(blitProgram, "uHud")
@@ -320,18 +338,16 @@ class DualZoomPipeline(
         blitUHiCompressLoc = GLES30.glGetUniformLocation(blitProgram, "uHiCompress")
         blitUFaceRectLoc = GLES30.glGetUniformLocation(blitProgram, "uFaceRect")
         blitUFaceWeightLoc = GLES30.glGetUniformLocation(blitProgram, "uFaceWeight")
-        blitUEisShiftStartLoc = GLES30.glGetUniformLocation(blitProgram, "uEisShiftStart")
-        blitUEisShiftEndLoc = GLES30.glGetUniformLocation(blitProgram, "uEisShiftEnd")
-        blitUEisRotStartLoc = GLES30.glGetUniformLocation(blitProgram, "uEisRotStart")
-        blitUEisRotEndLoc = GLES30.glGetUniformLocation(blitProgram, "uEisRotEnd")
+        blitUEisMatStartLoc = GLES30.glGetUniformLocation(blitProgram, "uEisMatStart")
+        blitUEisMatEndLoc = GLES30.glGetUniformLocation(blitProgram, "uEisMatEnd")
+        blitUEisFocalLoc = GLES30.glGetUniformLocation(blitProgram, "uEisFocal")
         blitUEisScaleLoc = GLES30.glGetUniformLocation(blitProgram, "uEisScale")
-        blitUEisAspectLoc = GLES30.glGetUniformLocation(blitProgram, "uEisAspect")
 
         if (isDual) compTarget.allocate(uprightOutputSize)
-        tnrTargets.forEach { it.allocate(uprightOutputSize) }
+        if (!directOesMode) tnrTargets.forEach { it.allocate(uprightOutputSize) }
         illumA.allocate(ILLUM_SIZE)
         illumB.allocate(ILLUM_SIZE)
-        lumaSmall.allocate(SMALL)
+        if (!directOesMode) lumaSmall.allocate(SMALL)
         hudTexture = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hudTexture)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -340,7 +356,7 @@ class DualZoomPipeline(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, hudBitmap, 0)
 
-        inputs.forEachIndexed { i, input -> input.setup(handler) { onFrame(i) } }
+        inputs.forEachIndexed { i, input -> input.setup(handler, allocateUpright = !directOesMode) { onFrame(i) } }
         if (isDual) {
             refSmall.allocate(SMALL)
             teleSmall.allocate(SMALL)
@@ -354,6 +370,8 @@ class DualZoomPipeline(
         }
         previewEgl = egl.createWindowSurface(preview)
         previewSize = size
+        egl.makeCurrent(previewEgl!!)
+        egl.disableSwapInterval()
     }
 
     override fun setDisplayZoom(zoom: Float) {
@@ -441,6 +459,13 @@ class DualZoomPipeline(
                 for (i in inputs.indices) {
                     if (i != oldPair && i != oldPair + 1) hasFreshFrame[i] = false
                 }
+                val curZ = displayZoom ?: stops[mainIndex]
+                if (oldPair >= mainIndex && index < mainIndex && curZ > stops[mainIndex] * 1.05f) {
+                    pair0CarryScale = lastPair1AnchorScale
+                    pair0CarryFromZoom = curZ
+                } else {
+                    pair0CarryFromZoom = 1f
+                }
             }
             alignments[index].needsRefresh = true
             lateTeleFadePair = -1
@@ -450,8 +475,11 @@ class DualZoomPipeline(
 
     override fun startEncoding(encoder: Surface) = onGl {
         encoderEgl = egl.createWindowSurface(encoder)
+        egl.makeCurrent(encoderEgl!!)
+        egl.disableSwapInterval()
         lastEncodedNs = 0L
-        startTicking()
+        recordPreviewParity = false
+        if (isDual) startTicking()
     }
 
     override fun stopEncoding() = onGl {
@@ -516,7 +544,11 @@ class DualZoomPipeline(
         val preview = previewEgl ?: return
         val copy = copyProgram ?: return
         egl.makeCurrent(preview)
-        inputs[index].update(copy)
+        if (directOesMode) {
+            inputs[index].latchOnly()
+        } else {
+            inputs[index].update(copy)
+        }
         val wasFresh = hasFreshFrame[index]
         hasFreshFrame[index] = true
         if (!isDual) {
@@ -546,8 +578,10 @@ class DualZoomPipeline(
             onPairLive?.let { callback -> mainHandler.post { callback() } }
             onPairLive = null
         }
-        // The pair's wide lens paces the picture; the others only refresh their frame.
-        if (index != pair) return
+        // Pace from the pair's wide lens once live, falling back to the shared 1x lens while a
+        // newly activated wider lens (e.g. 0.6x during 5x -> 0.6x) is still delivering its first frame.
+        val pacer = if (hasFreshFrame[pair]) pair else if (hasFreshFrame[pair + 1]) pair + 1 else pair
+        if (index != pacer) return
         lastWideWallNs = System.nanoTime()
         val zoomSteady = displayZoom == renderedZoom && lateWideGlideStartNs == 0L
         val curZoom = displayZoom ?: stops[pair]
@@ -556,7 +590,7 @@ class DualZoomPipeline(
         // alignment fresh on 1x (where wShift is 0 so updates are invisible) right before zooming in.
         val settledOnTele = pair >= mainIndex && curZoom >= teleStop * switchStart
         val alignPeriod = if (pair >= mainIndex) ALIGN_EVERY_FRAMES_MAIN else ALIGN_EVERY_FRAMES_UW
-        val allowPeriodicAlign = zoomSteady && !settledOnTele && wide.frames % alignPeriod == 0L
+        val allowPeriodicAlign = zoomSteady && !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
         if (live && (!a.aligned || a.needsRefresh || allowPeriodicAlign)) {
             measureAlignment()
         }
@@ -578,9 +612,16 @@ class DualZoomPipeline(
     private fun render(fromCamera: Boolean, preview: Boolean) {
         val previewSurface = previewEgl ?: return
         val now = System.nanoTime()
+        val activeTs = if (!isDual) {
+            inputs[0].timestamp
+        } else if (hasFreshFrame[pair]) {
+            inputs[pair].timestamp
+        } else {
+            inputs[pair + 1].timestamp
+        }
         val outNs = when {
-            lastOutNs == 0L -> wide.timestamp
-            fromCamera -> maxOf(wide.timestamp, lastOutNs + 1_000_000L)
+            lastOutNs == 0L -> activeTs
+            fromCamera -> maxOf(activeTs, lastOutNs + 1_000_000L)
             else -> lastOutNs + (now - lastOutWallNs)
         }
         val rawZoom = displayZoom ?: wideStop
@@ -631,18 +672,40 @@ class DualZoomPipeline(
             wideTex = inputs[0].upright.texture
             teleTex = wideTex
         }
-        // Sample per-scanline rolling-shutter-compensated 200 Hz gyroscope EIS / 360-deg Horizon Lock.
-        val activeHasOis = !isDual || zoom >= 0.98f
+        // Sample zero-stall 400 Hz 3D Quaternion SLERP + Pinhole Perspective Homography EIS.
         val gyro = gyroStabilizer
-        if (gyro != null) {
-            val frameTs = if (isDual && params.teleMix >= 0.5f) inputs[rPair + 1].timestamp else inputs[rPair].timestamp
-            gyro.sampleScanline(frameTs, telemetry?.exposureNs ?: 0L, readoutNs, zoom, activeHasOis, eisSample)
+        val frameTs = if (!isDual) {
+            inputs[0].timestamp
         } else {
-            eisSample[0] = 0f; eisSample[1] = 0f; eisSample[2] = 0f; eisSample[3] = 0f
-            eisSample[4] = 1f; eisSample[5] = 0f; eisSample[6] = 1f; eisSample[7] = 0f
-            eisSample[8] = 1f
+            val wideOk = hasFreshFrame[rPair] && inputs[rPair].timestamp > 0L
+            val teleOk = hasFreshFrame[rPair + 1] && inputs[rPair + 1].timestamp > 0L
+            when {
+                wideOk && teleOk -> {
+                    val wTs = inputs[rPair].timestamp
+                    val tTs = inputs[rPair + 1].timestamp
+                    val m = params.teleMix.coerceIn(0f, 1f)
+                    wTs + ((tTs - wTs) * m).toLong()
+                }
+                teleOk -> inputs[rPair + 1].timestamp
+                wideOk -> inputs[rPair].timestamp
+                else -> activeTs
+            }
         }
-        val eisActive = eisSample[8] < 0.999f
+        val gyroZoom = if (!isDual) zoom * stops[0] else zoom
+        if (gyro != null) {
+            gyro.sampleHomography(
+                frameTimestampNs = frameTs,
+                exposureNs = telemetry?.exposureNs ?: 0L,
+                readoutNs = readoutNs,
+                zoom = gyroZoom,
+                outMatStart = eisMatStart,
+                outMatEnd = eisMatEnd,
+                outParams = eisParams,
+            )
+        } else {
+            eisParams[0] = 1f
+        }
+        val eisActive = eisParams[0] < 0.999f
 
         // Smoothly interpolate human/face semantic mask on the GL thread so relighting never pops.
         val faceTargetW = if (targetFaceDetected) 1f else 0f
@@ -666,67 +729,89 @@ class DualZoomPipeline(
 
         val usePost = hdrNrEnabled
         val encoder = encoderEgl
-        val shouldEncode = encoder != null && (lastEncodedNs == 0L || outNs >= lastEncodedNs + encodeIntervalNs - encodeSlackNs)
+        val shouldEncode = encoder != null && if (isDual) {
+            lastEncodedNs == 0L || outNs >= lastEncodedNs + encodeIntervalNs - encodeSlackNs
+        } else {
+            fromCamera
+        }
         val needBlit = usePost || eisActive || !isDual
 
         var outputTex = 0
         if (needBlit) {
             egl.makeCurrent(previewSurface)
-            val baseTex = if (isDual) {
-                // Pass 1: composite wide + tele upright into compTarget.
-                compTarget.bind()
-                composite(uprightOutputSize, IDENTITY_MAT3, params, wideTex, teleTex)
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                compTarget.texture
+            if (directOesMode) {
+                // Zero-copy, ZERO-readback direct-OES path (Mali-G615 MC2):
+                // - MediaTek hardware ISP 3DNR cleans temporal noise in silicon (0% GPU cost).
+                // - Scene ETTR & tone params come from hardware ISO/shutter (0.00 ms, zero GL stall!).
+                // - GPU builds tiny 64x112 illumination map and shades OES -> Encoder in 1 pass.
+                if (fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)) {
+                    updateToneFromExposureMeta()
+                }
+                if (usePost) {
+                    val copy = copyProgram
+                    if (copy != null) {
+                        illumB.bind()
+                        GLES30.glViewport(0, 0, ILLUM_W, ILLUM_H)
+                        copy.draw(inputs[0].oes, inputs[0].matrix)
+                        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                        buildIlluminationMap(illumB.texture)
+                    }
+                }
+                outputTex = inputs[0].oes
             } else {
-                // Single-stream (HDR 60p or 1x Horizon Lock): skip compTarget copy completely.
-                inputs[0].upright.texture
-            }
+                val baseTex = if (isDual) {
+                    // Pass 1: composite wide + tele upright into compTarget.
+                    compTarget.bind()
+                    composite(uprightOutputSize, IDENTITY_MAT3, params, wideTex, teleTex)
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                    compTarget.texture
+                } else {
+                    // Single-stream (HDR 60p or 1x Horizon Lock): skip compTarget copy completely.
+                    inputs[0].upright.texture
+                }
 
-            // Periodically measure real-time dynamic range (luma, P05, P95, clip %) off the GL thread.
-            val lumaModulo = if (targetFps >= 60) LUMA_EVERY_FRAMES_60 else LUMA_EVERY_FRAMES
-            if (fromCamera && (lumaFrameCounter++ % lumaModulo == 0L)) {
-                analyzeLumaAsync(params, wideTex, teleTex)
-            }
+                // Periodically measure real-time dynamic range (luma, P05, P95, clip %) off the GL thread.
+                val lumaModulo = if (targetFps >= 60) LUMA_EVERY_FRAMES_60 else LUMA_EVERY_FRAMES
+                if (fromCamera && (lumaFrameCounter++ % lumaModulo == 0L)) {
+                    analyzeLumaAsync(params, wideTex, teleTex)
+                }
 
-            if (usePost) {
-                // Pass 2a: variance-clamped temporal + spatial NR (linear-denoised output, no tone curve).
-                val prevTarget = tnrTargets[tnrIndex]
-                val nextIndex = 1 - tnrIndex
-                val nextTarget = tnrTargets[nextIndex]
-                val zoomJumped = abs(zoom - lastTnrZoom) > 0.015f
-                val hasPrev = tnrHasPrev && !zoomJumped
-                nextTarget.bind()
-                runHdrTnrPass(baseTex, prevTarget.texture, hasPrev)
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                tnrIndex = nextIndex
-                tnrHasPrev = true
-                lastTnrZoom = zoom
-                outputTex = nextTarget.texture
+                if (usePost) {
+                    // Pass 2a: variance-clamped temporal + spatial NR (linear-denoised output, no tone curve).
+                    val prevTarget = tnrTargets[tnrIndex]
+                    val nextIndex = 1 - tnrIndex
+                    val nextTarget = tnrTargets[nextIndex]
+                    val zoomJumped = abs(zoom - lastTnrZoom) > 0.015f
+                    val hasPrev = tnrHasPrev && !zoomJumped
+                    nextTarget.bind()
+                    runHdrTnrPass(baseTex, prevTarget.texture, hasPrev)
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+                    tnrIndex = nextIndex
+                    tnrHasPrev = true
+                    lastTnrZoom = zoom
+                    outputTex = nextTarget.texture
 
-                // Pass 2b: build wide, halo-free local illumination map (64x112) in 4 tiny separable passes.
-                buildIlluminationMap(outputTex)
-            } else {
-                outputTex = baseTex
+                    // Pass 2b: build wide, halo-free local illumination map (64x112) in 4 tiny separable passes.
+                    buildIlluminationMap(outputTex)
+                } else {
+                    outputTex = baseTex
+                }
             }
         } else if (fromCamera && telemetry != null && (lumaFrameCounter++ % LUMA_EVERY_FRAMES == 0L)) {
             egl.makeCurrent(previewSurface)
             analyzeLumaAsync(params, wideTex, teleTex)
         }
 
-        if (preview) {
-            egl.makeCurrent(previewSurface)
-            if (needBlit) {
-                blitWithOptionalHud(outputTex, previewSize, IDENTITY_MAT3, showHud = false, applyHdr = usePost)
-            } else {
-                composite(previewSize, IDENTITY_MAT3, params, wideTex, teleTex)
-            }
-            egl.swap(previewSurface, outNs)
-        }
-        // A steady targetFps grid for the encoder, whatever drew the picture.
+        // Encode FIRST so the recorded MP4 NEVER waits on TextureView / SurfaceFlinger preview swaps.
         if (shouldEncode) {
             val enc = encoder!!
-            val encodeNs = if (lastEncodedNs == 0L || outNs - lastEncodedNs > 2 * encodeIntervalNs) outNs else lastEncodedNs + encodeIntervalNs
+            val encodeNs = if (!isDual) {
+                outNs
+            } else if (lastEncodedNs == 0L || outNs - lastEncodedNs > 2 * encodeIntervalNs) {
+                outNs
+            } else {
+                lastEncodedNs + encodeIntervalNs
+            }
             egl.makeCurrent(enc)
             telemetry?.logFrame()
             if (needBlit) {
@@ -736,6 +821,21 @@ class DualZoomPipeline(
             }
             egl.swap(enc, encodeNs)
             lastEncodedNs = encodeNs
+        }
+        // On 2-core mid-range GPUs recording at 60fps, update the 540x960 viewfinder at 30 Hz
+        // while encoding 100% of camera frames at locked 60.0 fps (cuts preview GPU cost by 8x).
+        val drawPreview = preview && !(directOesMode && targetFps >= 60 && shouldEncode && run {
+            recordPreviewParity = !recordPreviewParity
+            recordPreviewParity
+        })
+        if (drawPreview) {
+            egl.makeCurrent(previewSurface)
+            if (needBlit) {
+                blitWithOptionalHud(outputTex, previewSize, IDENTITY_MAT3, showHud = false, applyHdr = usePost)
+            } else {
+                composite(previewSize, IDENTITY_MAT3, params, wideTex, teleTex)
+            }
+            egl.swap(previewSurface, outNs)
         }
         lastOutNs = outNs
         lastOutWallNs = now
@@ -752,6 +852,11 @@ class DualZoomPipeline(
         GLES30.glUniform1i(hdrUPrevLoc, 1)
         GLES30.glUniform1i(hdrUHasPrevLoc, if (hasPrev) 1 else 0)
         GLES30.glUniform1i(hdrUFastModeLoc, if (fastTnrMode) 1 else 0)
+        val iso = telemetry?.iso ?: 200
+        val isoFactor = ((iso - 100f) / 1400f).coerceIn(0f, 1f)
+        val liftFactor = ((smoothEvPull + smoothShadowLift - 0.35f) / 2.2f).coerceIn(0f, 1f)
+        val noiseStrength = (isoFactor * 0.65f + liftFactor * 0.55f).coerceIn(0.18f, 1.0f)
+        GLES30.glUniform1f(hdrUNoiseStrengthLoc, noiseStrength)
         GlQuad.draw(hdrAPosLoc)
     }
 
@@ -798,16 +903,23 @@ class DualZoomPipeline(
         GLES30.glViewport(0, 0, size.width, size.height)
         GLES30.glUseProgram(blitProgram)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
+        if (directOesMode) {
+            GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, srcTex)
+            GLES30.glUniformMatrix4fv(blitUTexMatrixLoc, 1, false, inputs[0].matrix, 0)
+        } else {
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
+        }
         GLES30.glUniform1i(blitUTexLoc, 0)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hudTexture)
-        GLES30.glUniform1i(blitUHudLoc, 1)
+        if (blitUHudLoc >= 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hudTexture)
+            GLES30.glUniform1i(blitUHudLoc, 1)
+        }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumB.texture)
         GLES30.glUniform1i(blitUIllumLoc, 2)
         GLES30.glUniformMatrix3fv(blitUOutLoc, 1, false, outMatrix, 0)
-        GLES30.glUniform1i(blitUShowHudLoc, if (showHud) 1 else 0)
+        if (blitUShowHudLoc >= 0) GLES30.glUniform1i(blitUShowHudLoc, if (showHud) 1 else 0)
         GLES30.glUniform1i(blitUHdrOnLoc, if (applyHdr) 1 else 0)
         GLES30.glUniform1f(blitUEvPullLoc, smoothEvPull)
         GLES30.glUniform1f(blitUShadowLiftLoc, smoothShadowLift)
@@ -821,12 +933,10 @@ class DualZoomPipeline(
             smoothFaceRv * 2.0f,
         )
         GLES30.glUniform1f(blitUFaceWeightLoc, smoothFaceWeight)
-        GLES30.glUniform2f(blitUEisShiftStartLoc, eisSample[0], eisSample[1])
-        GLES30.glUniform2f(blitUEisShiftEndLoc, eisSample[2], eisSample[3])
-        GLES30.glUniform2f(blitUEisRotStartLoc, eisSample[4], eisSample[5])
-        GLES30.glUniform2f(blitUEisRotEndLoc, eisSample[6], eisSample[7])
-        GLES30.glUniform1f(blitUEisScaleLoc, eisSample[8])
-        GLES30.glUniform1f(blitUEisAspectLoc, uprightAspect)
+        GLES30.glUniformMatrix3fv(blitUEisMatStartLoc, 1, false, eisMatStart, 0)
+        GLES30.glUniformMatrix3fv(blitUEisMatEndLoc, 1, false, eisMatEnd, 0)
+        GLES30.glUniform2f(blitUEisFocalLoc, eisParams[1], eisParams[2])
+        GLES30.glUniform1f(blitUEisScaleLoc, eisParams[0])
         GlQuad.draw(blitAPosLoc)
     }
 
@@ -837,6 +947,44 @@ class DualZoomPipeline(
         t.drawHud(hudBitmap)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hudTexture)
         GLUtils.texSubImage2D(GLES30.GL_TEXTURE_2D, 0, 0, 0, hudBitmap)
+    }
+
+    /**
+     * Zero-stall HDR metering for direct-OES mode: derives highlight-protection ETTR and local
+     * tone parameters directly from MediaTek's live hardware AE (ISO + exposure time), avoiding
+     * glReadPixels / glMapBufferRange pipeline flushes on Mali GPUs (which stalled 70ms/tick).
+     */
+    private fun updateToneFromExposureMeta() {
+        val t = telemetry
+        val iso = (t?.iso ?: 200).coerceAtLeast(50).toFloat()
+        val expMs = ((t?.exposureNs ?: 10_000_000L) / 1_000_000f).coerceIn(0.05f, 33.3f)
+        // Scene brightness proxy: smaller (iso * expMs) = brighter sunlight / higher highlight risk.
+        val exposureProduct = iso * expMs
+        // Sunlight (~50*0.5ms=25) -> brightFactor 1.0; indoor (~600*10ms=6000) -> 0.0.
+        val brightFactor = (1f - (ln(exposureProduct / 40f) / ln(150f))).coerceIn(0f, 1f)
+        val darkFactor = ((ln(exposureProduct / 1500f) / ln(12f))).coerceIn(0f, 1f)
+
+        if (hdrNrEnabled) {
+            val targetEv = -(brightFactor * 1.15f + (1f - darkFactor) * 0.20f).coerceIn(0f, 1.35f)
+            val nextEv = ettrEvPull + (targetEv - ettrEvPull) * 0.14f
+            ettrEvPull = nextEv
+            onHdrEvRequest?.invoke(nextEv)
+            smoothEvPull += (-nextEv - smoothEvPull) * 0.16f
+        } else {
+            ettrEvPull = 0f
+            smoothEvPull = 0f
+        }
+
+        val targetLift = (0.34f + brightFactor * 0.18f + darkFactor * 0.08f).coerceIn(0.28f, 0.56f)
+        val targetCompress = (0.28f + brightFactor * 0.38f).coerceIn(0.24f, 0.68f)
+        smoothShadowLift += (targetLift - smoothShadowLift) * 0.12f
+        smoothHiCompress += (targetCompress - smoothHiCompress) * 0.12f
+
+        t?.let {
+            it.evPull = ettrEvPull
+            it.shadowLift = smoothShadowLift
+            it.hiCompress = smoothHiCompress
+        }
     }
 
     /** Captures a tiny 96x160 copy of the current view and computes histogram percentiles off the GL thread. */
@@ -993,13 +1141,21 @@ class DualZoomPipeline(
                 wShiftX = (anchorX + remX * toward) * effRatio
                 wShiftY = (anchorY + remY * toward) * effRatio
                 wK = (rWideStop * scaleFix) / zoom
-                // Constant safeScale across the entire 0.6x..1x..3x range of this pair so zooming
-                // from 1x down to 0.6x is strictly monotonic (never jumps forward then backward).
+                // Constant safeScale across 0.6x..1x; if we just swapped live from Pair 1 -> Pair 0
+                // while zooming out above 1x, ease smoothly from Pair 1's anchorScale to safeScale
+                // by 1x so there is zero zoom pop at the handoff.
                 val maxW = maxOf(abs(anchorX * effRatio), abs(anchorY * effRatio))
                 val minScaleEdge = if (scaleFix > 1f) 1f / scaleFix else 1f
                 val safeScale = minOf(1f / (1f + 2f * maxW), minScaleEdge)
-                wK *= safeScale
-                tK *= safeScale
+                val effScale = if (pair0CarryFromZoom > rTeleStop * 1.02f && zoom > rTeleStop) {
+                    val carryT = smoothstep(((zoom - rTeleStop) / (pair0CarryFromZoom - rTeleStop)).coerceIn(0f, 1f))
+                    safeScale + (pair0CarryScale - safeScale) * carryT
+                } else {
+                    pair0CarryFromZoom = 1f
+                    safeScale
+                }
+                wK *= effScale
+                tK *= effScale
             } else {
                 // Pair at/above 1x (Main + Tele): keep 1x Main fixed at (0, 0) at 1x, while 5x Tele
                 // is shifted (+anchorX, +anchorY) and scale-calibrated (rTeleStop * scaleFix) onto
@@ -1015,11 +1171,10 @@ class DualZoomPipeline(
                 // applied identically to BOTH wK and tK so magnification stays locked 1:1.
                 val maxT = maxOf(abs(anchorX), abs(anchorY))
                 val teleEdge = maxOf(1f, scaleFix) * (1f + 2f * maxT)
-                if (teleEdge > 1f) {
-                    val anchorScale = 1f / (1f + (teleEdge - 1f) * toward)
-                    wK *= anchorScale
-                    tK *= anchorScale
-                }
+                val anchorScale = if (teleEdge > 1f) 1f / (1f + (teleEdge - 1f) * toward) else 1f
+                lastPair1AnchorScale = anchorScale
+                wK *= anchorScale
+                tK *= anchorScale
                 // Only extreme close-up parallax beyond MAX_ANCHOR_SHIFT blends subtly into Main.
                 wShiftX = remX * toward * ratio
                 wShiftY = remY * toward * ratio
@@ -1308,7 +1463,7 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_MAIN = 8L
         const val ALIGN_EVERY_FRAMES_UW = 18L
         const val LUMA_EVERY_FRAMES = 3L
-        const val LUMA_EVERY_FRAMES_60 = 6L
+        const val LUMA_EVERY_FRAMES_60 = 12L
         const val TONE_SMOOTH_ALPHA = 0.055f
         const val HUD_UPDATE_NS = 180_000_000L
         const val SMALL_W = 96
@@ -1328,11 +1483,11 @@ class DualZoomPipeline(
         const val MAX_ANCHOR_SHIFT = 0.15f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
-        // Wide feathered crossfade windows so the narrower lens melts organically into the center
-        // while zooming instead of popping sharply ("jedug") at the stop.
+        // Tight, clean dual-stream crossfade windows matching 0.82x..1.0x (UW <-> Main)
+        // and 4.50x..5.0x (Main <-> Tele) so the narrower lens already fills >= 90% of the frame.
         const val ALIGN_FROM_FRACTION = 0.12f
-        const val SWITCH_START_UW = 0.78f
-        const val SWITCH_START_TELE = 0.72f
+        const val SWITCH_START_UW = 0.82f
+        const val SWITCH_START_TELE = 0.90f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele
         // melts seamlessly over it across a wide feathered radial/edge window with two-way color match.
@@ -1357,9 +1512,8 @@ void main() {
     if (uTeleMix > 0.0) {
         vec2 teleUv = 0.5 + (uv - 0.5) * uTeleK + uTeleShift;
         vec2 d = min(teleUv, 1.0 - teleUv);
-        // Wide soft edge feather early in the transition (0.18 -> 0.004) so the sharper tele
-        // core melts invisibly into the wide surround with zero hard seam or pop.
-        float feather = mix(0.18, 0.004, uTeleMix);
+        // Crisp soft edge feather (0.10 -> 0.004) so the sharper tele melts invisibly into wide.
+        float feather = mix(0.10, 0.004, uTeleMix);
         float cover = (uTeleMix >= 0.999 && uTeleK <= 1.001) ? 1.0 : smoothstep(0.0, feather, min(d.x, d.y));
         vec3 tc = texture(uTele, clamp(teleUv, 0.0, 1.0)).rgb * uTeleGain;
         c = mix(c, tc, uTeleMix * cover);
@@ -1367,9 +1521,9 @@ void main() {
     color = vec4(min(c, vec3(1.0)), 1.0);
 }"""
 
-        // Pass 2: Luma/Chroma-aware Bilateral + Variance-Clamped Multi-Frame Temporal NR.
-        // Uses full 3x3 neighborhood at 30fps, and ultra-fast 5-tap cross at 60fps so frame pacing
-        // stays locked at 60.0 fps with clean, speckle-free shadows and zero motion ghosting.
+        // Pass 2: ISO- & Shadow-Lift-Adaptive Luma/Chroma Bilateral + Variance-Guided Temporal NR.
+        // Uses full 3x3 neighborhood on flagship 30fps, and ultra-fast 5-tap cross at 60fps / Mali-G615
+        // (zero extra texture fetches) with separate luma/chroma temporal decay to wipe HDR shadow speckle.
         const val HDR_TNR_FRAGMENT = """#version 300 es
 precision highp float;
 in vec2 vTc;
@@ -1377,52 +1531,78 @@ uniform sampler2D uCur;
 uniform sampler2D uPrev;
 uniform int uHasPrev;
 uniform int uFastMode;
+uniform float uNoiseStrength;
 out vec4 color;
 
 const vec3 LUMA_W = vec3(0.2126, 0.7152, 0.0722);
+
+float fastExp(float x) {
+    return 1.0 / (1.0 + x + 0.5 * x * x);
+}
 
 void main() {
     vec2 px = 1.0 / vec2(textureSize(uCur, 0));
     vec3 c0 = texture(uCur, vTc).rgb;
     float y0 = dot(c0, LUMA_W);
-    float darkMask = 1.0 - smoothstep(0.08, 0.52, y0);
-    float lumaSigma = mix(140.0, 52.0, darkMask);
-    float chromaSigma = mix(50.0, 14.0, darkMask);
+    float nr = clamp(uNoiseStrength, 0.0, 1.0);
+    float darkMask = 1.0 - smoothstep(0.06, 0.56, y0);
+    // Widen bilateral sigmas smoothly in dark shadows & high ISO/ETTR lift so chroma speckles
+    // vanish before localSmartHdr lifts shadows, while bright textures remain razor-sharp.
+    float lumaSigma = mix(mix(165.0, 110.0, nr), mix(56.0, 26.0, nr), darkMask);
+    float chromaSigma = mix(mix(56.0, 32.0, nr), mix(14.0, 5.5, nr), darkMask);
 
-    vec3 lo = c0;
-    vec3 hi = c0;
-    float sumY = y0 * 1.5;
-    float wSumY = 1.5;
-    vec3 sumC = (c0 - vec3(y0)) * 1.2;
-    float wSumC = 1.2;
+    vec3 sumRgb = c0;
+    vec3 sumSqRgb = c0 * c0;
+    float tapCount = 1.0;
+    float centerW = mix(1.5, 1.15, darkMask * nr);
+    float sumY = y0 * centerW;
+    float wSumY = centerW;
+    vec3 c0Chroma = c0 - vec3(y0);
+    vec3 sumC = c0Chroma * mix(1.15, 0.85, darkMask * nr);
+    float wSumC = mix(1.15, 0.85, darkMask * nr);
 
     for (int dy = -1; dy <= 1; dy++) {
         for (int dx = -1; dx <= 1; dx++) {
             if (dx == 0 && dy == 0) continue;
             if (uFastMode != 0 && dx != 0 && dy != 0) continue;
             vec3 s = texture(uCur, clamp(vTc + vec2(float(dx) * px.x, float(dy) * px.y), 0.0, 1.0)).rgb;
-            lo = min(lo, s);
-            hi = max(hi, s);
+            sumRgb += s;
+            sumSqRgb += s * s;
+            tapCount += 1.0;
             float ys = dot(s, LUMA_W);
             float dyDiff = ys - y0;
-            vec3 dc = (s - vec3(ys)) - (c0 - vec3(y0));
-            float wy = exp(-dyDiff * dyDiff * lumaSigma);
-            float wc = exp(-(dyDiff * dyDiff * chromaSigma + dot(dc, dc) * chromaSigma));
+            vec3 sc = s - vec3(ys);
+            vec3 dc = sc - c0Chroma;
+            float wy = fastExp(dyDiff * dyDiff * lumaSigma);
+            float wc = fastExp(dyDiff * dyDiff * chromaSigma + dot(dc, dc) * chromaSigma);
             sumY += ys * wy;
             wSumY += wy;
-            sumC += (s - vec3(ys)) * wc;
+            sumC += sc * wc;
             wSumC += wc;
         }
     }
     vec3 clean = clamp(vec3(sumY / wSumY) + (sumC / wSumC), 0.0, 1.0);
 
     if (uHasPrev != 0) {
+        vec3 mean = sumRgb / tapCount;
+        vec3 variance = max(sumSqRgb / tapCount - mean * mean, vec3(0.0));
+        vec3 stdDev = sqrt(variance);
+        float gamma = mix(1.18, mix(1.65, 2.05, nr), darkMask);
         vec3 prev = texture(uPrev, vTc).rgb;
-        vec3 prevClamped = clamp(prev, lo, hi);
+        vec3 prevClamped = clamp(prev, mean - stdDev * gamma, mean + stdDev * gamma);
         vec3 diff = clean - prevClamped;
-        float maxBlend = mix(0.26, 0.58, darkMask);
-        float tWeight = exp(-dot(diff, diff) * 72.0) * maxBlend;
-        clean = mix(clean, prevClamped, tWeight);
+        float diffSq = dot(diff, diff);
+        float motionSens = mix(88.0, 52.0, darkMask * nr);
+        float motionGate = fastExp(diffSq * motionSens);
+        // Stronger temporal blending on chroma than luma: eliminates dancing color noise in
+        // lifted HDR shadows while keeping moving edges crisp with zero ghosting.
+        float tWeightY = motionGate * mix(0.24, 0.62, darkMask) * (0.72 + 0.36 * nr);
+        float tWeightC = motionGate * mix(0.42, 0.80, darkMask) * (0.78 + 0.28 * nr);
+        float cleanY = dot(clean, LUMA_W);
+        float prevY = dot(prevClamped, LUMA_W);
+        float outY = mix(cleanY, prevY, clamp(tWeightY, 0.0, 0.72));
+        vec3 outC = mix(clean - vec3(cleanY), prevClamped - vec3(prevY), clamp(tWeightC, 0.0, 0.84));
+        clean = clamp(vec3(outY) + outC, 0.0, 1.0);
     }
     color = vec4(clean, 1.0);
 }"""
@@ -1466,12 +1646,10 @@ uniform float uShadowLift;
 uniform float uHiCompress;
 uniform vec4 uFaceRect;
 uniform float uFaceWeight;
-uniform vec2 uEisShiftStart;
-uniform vec2 uEisShiftEnd;
-uniform vec2 uEisRotStart;
-uniform vec2 uEisRotEnd;
+uniform mat3 uEisMatStart;
+uniform mat3 uEisMatEnd;
+uniform vec2 uEisFocal;
 uniform float uEisScale;
-uniform float uEisAspect;
 out vec4 color;
 
 vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
@@ -1503,11 +1681,10 @@ vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
     float wHi = smoothstep(0.42, 0.80, guide);
     float stops = mix(mix(shadowStops, midStops, wMid), hiStops, wHi);
 
-    // Very gentle micro-contrast detail preservation (keeps texture natural without creating harsh
-    // aliased edges on top of ISP sharpening).
+    // Very gentle micro-contrast detail preservation (algebraic approx avoids costly pow()).
     float detailRatio = pixSrgb / max(envLuma, 0.06);
-    float localDetail = clamp(pow(max(detailRatio, 0.20), 0.05), 0.95, 1.05);
-    float blackProtect = smoothstep(0.002, 0.016, pixSrgb);
+    float localDetail = clamp(1.0 + (detailRatio - 1.0) * 0.05, 0.95, 1.05);
+    float blackProtect = smoothstep(0.006, 0.026, pixSrgb);
     float gain = exp2(stops * blackProtect) * mix(1.0, localDetail, blackProtect);
     vec3 hdr = lin * gain;
 
@@ -1518,11 +1695,10 @@ vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
     float kneeScale = (hdrY > 0.0005) ? (kneeY / hdrY) : 1.0;
     vec3 mapped = sqrt(clamp(hdr * kneeScale, 0.0, 1.0));
 
-    // Gentle shadow toe lift so deep shaded foliage under harsh sunlight stays detailed and open.
+    // Fast algebraic shadow toe lift (eliminates 3-channel pow() on Mali GPU for locked 60fps).
     float mLuma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-    float toeGamma = mix(0.82, 1.0, smoothstep(0.02, 0.46, mLuma));
-    toeGamma = mix(toeGamma, min(toeGamma, 0.88), personMask * 0.5);
-    mapped = pow(max(mapped, vec3(0.0001)), vec3(toeGamma));
+    float toeAmt = (1.0 - smoothstep(0.02, 0.46, mLuma)) * mix(0.22, 0.14, personMask * 0.5);
+    mapped = clamp(mapped + mapped * (1.0 - mapped) * toeAmt, 0.0, 1.0);
 
     // Natural iPhone-like colour: calm shadow saturation, true midtones, clean highlight roll-off.
     float l2 = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
@@ -1536,16 +1712,19 @@ void main() {
     vec2 uv = (uOut * vec3(vTc, 1.0)).xy;
     vec2 suv = uv;
     if (uEisScale < 0.999) {
-        // Sensor (90 deg rotated) reads out rows right -> left in portrait (scanT = 1.0 - uv.x);
-        // interpolating shift & roll across scanT de-warps rolling shutter skew in real time.
+        // Sensor (90 deg rotated) reads out rows right -> left in portrait (scanT = 1.0 - uv.x).
+        // Exact per-scanline 3D pinhole perspective homography (K * R_corr * K^-1):
+        // eliminates 0.6x ultra-wide keystone swimming, rolling-shutter jello, and roll cleanly.
         float scanT = 1.0 - uv.x;
-        vec2 shift = mix(uEisShiftStart, uEisShiftEnd, scanT);
-        vec2 rot = normalize(mix(uEisRotStart, uEisRotEnd, scanT));
-        vec2 p = (uv - 0.5) * uEisScale;
-        p.x *= uEisAspect;
-        p = vec2(p.x * rot.x + p.y * rot.y, -p.x * rot.y + p.y * rot.x);
-        p.x /= uEisAspect;
-        suv = 0.5 + p + shift;
+        mat3 R = uEisMatStart * (1.0 - scanT) + uEisMatEnd * scanT;
+        vec3 ray = vec3(
+            ((uv.x - 0.5) * uEisScale) / uEisFocal.x,
+            ((uv.y - 0.5) * uEisScale) / uEisFocal.y,
+            -1.0
+        );
+        vec3 w = R * ray;
+        float invZ = 1.0 / max(-w.z, 0.0001);
+        suv = vec2(0.5 + (w.x * invZ) * uEisFocal.x, 0.5 + (w.y * invZ) * uEisFocal.y);
     }
     suv = clamp(suv, 0.0, 1.0);
     vec3 c = texture(uTex, suv).rgb;
@@ -1557,6 +1736,96 @@ void main() {
         vec2 hudUv = vec2((uv.x - 0.02) / 0.96, (0.968 - uv.y) / 0.048);
         vec4 h = texture(uHud, hudUv);
         c = mix(c, h.rgb, h.a);
+    }
+    color = vec4(c, 1.0);
+}"""
+
+        // Zero-copy direct-OES single-pass HDR + EIS/Horizon-Lock shader for 2-core GPUs (Mali-G615 MC2)
+        // paired with MediaTek hardware ISP 3DNR: highp FP32 UVs (zero staircase aliasing) +
+        // mediump FP16 RGB color math (2x Valhall ALU throughput, half thermal power, locked 60.0 fps).
+        const val BLIT_OES_HDR_FRAGMENT = """#version 300 es
+#extension GL_OES_EGL_image_external_essl3 : require
+precision mediump float;
+in highp vec2 vTc;
+uniform samplerExternalOES uTex;
+uniform highp mat4 uTexMatrix;
+uniform sampler2D uIllum;
+uniform highp mat3 uOut;
+uniform int uHdrOn;
+uniform float uEvPull;
+uniform float uShadowLift;
+uniform float uHiCompress;
+uniform vec4 uFaceRect;
+uniform float uFaceWeight;
+uniform highp mat3 uEisMatStart;
+uniform highp mat3 uEisMatEnd;
+uniform highp vec2 uEisFocal;
+uniform highp float uEisScale;
+out vec4 color;
+
+vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
+    vec3 lin = c * c;
+    float pixY = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+    float pixSrgb = sqrt(max(pixY, 0.0));
+    float guide = mix(envLuma, pixSrgb, 0.26);
+
+    float personMask = 0.0;
+    if (uFaceWeight > 0.005) {
+        vec2 rel = (suv - uFaceRect.xy) / max(uFaceRect.zw, vec2(0.05));
+        personMask = uFaceWeight * smoothstep(1.35, 0.35, length(rel));
+    }
+
+    float faceFill = personMask * (1.0 - smoothstep(0.35, 0.72, pixSrgb)) * 0.48;
+    float shadowStops = uEvPull * 1.12 + uShadowLift + faceFill;
+    float midStops = uEvPull * 0.50 + uShadowLift * 0.14;
+    float hiStops = -uHiCompress * 0.62;
+    float wMid = smoothstep(0.05, 0.40, guide);
+    float wHi = smoothstep(0.42, 0.80, guide);
+    float stops = mix(mix(shadowStops, midStops, wMid), hiStops, wHi);
+
+    float detailRatio = pixSrgb / max(envLuma, 0.06);
+    float localDetail = clamp(1.0 + (detailRatio - 1.0) * 0.05, 0.95, 1.05);
+    float blackProtect = smoothstep(0.006, 0.026, pixSrgb);
+    float gain = exp2(stops * blackProtect) * mix(1.0, localDetail, blackProtect);
+    vec3 hdr = lin * gain;
+
+    float hdrY = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
+    float kneeY = hdrY / (1.0 + uHiCompress * 1.15 * max(hdrY - 0.46, 0.0));
+    float kneeScale = (hdrY > 0.0005) ? (kneeY / hdrY) : 1.0;
+    vec3 mapped = sqrt(clamp(hdr * kneeScale, 0.0, 1.0));
+
+    float mLuma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+    float toeAmt = (1.0 - smoothstep(0.02, 0.46, mLuma)) * mix(0.22, 0.14, personMask * 0.5);
+    mapped = clamp(mapped + mapped * (1.0 - mapped) * toeAmt, 0.0, 1.0);
+
+    float l2 = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
+    float shadowSat = mix(0.92, 0.98, smoothstep(0.10, 0.42, l2));
+    float faceSat = mix(shadowSat, 0.94, personMask * 0.6);
+    float sat = mix(faceSat, 0.86, smoothstep(0.80, 0.99, l2));
+    return clamp(mix(vec3(l2), mapped, sat), 0.0, 1.0);
+}
+
+void main() {
+    highp vec2 uv = (uOut * vec3(vTc, 1.0)).xy;
+    highp vec2 suv = uv;
+    if (uEisScale < 0.999) {
+        highp float scanT = 1.0 - uv.x;
+        highp mat3 R = uEisMatStart * (1.0 - scanT) + uEisMatEnd * scanT;
+        highp vec3 ray = vec3(
+            ((uv.x - 0.5) * uEisScale) / uEisFocal.x,
+            ((uv.y - 0.5) * uEisScale) / uEisFocal.y,
+            -1.0
+        );
+        highp vec3 w = R * ray;
+        highp float invZ = 1.0 / max(-w.z, 0.0001);
+        suv = vec2(0.5 + (w.x * invZ) * uEisFocal.x, 0.5 + (w.y * invZ) * uEisFocal.y);
+    }
+    suv = clamp(suv, 0.0, 1.0);
+    highp vec2 oesUv = (uTexMatrix * vec4(suv, 0.0, 1.0)).xy;
+    vec3 c = texture(uTex, oesUv).rgb;
+    if (uHdrOn != 0) {
+        float env = texture(uIllum, suv).r;
+        c = localSmartHdr(c, env, suv);
     }
     color = vec4(c, 1.0);
 }"""

@@ -20,8 +20,8 @@
         <item name="android:layout_height">32dp</item>
         <item name="android:background">@drawable/auto_button_bg</item>
         <item name="android:gravity">center</item>
-        <item name="android:paddingStart">12dp</item>
-        <item name="android:paddingEnd">12dp</item>
+        <item name="android:paddingStart">10dp</item>
+        <item name="android:paddingEnd">10dp</item>
         <item name="android:textColor">@color/auto_button_text</item>
         <item name="android:textSize">12sp</item>
         <item name="android:textStyle">bold</item>

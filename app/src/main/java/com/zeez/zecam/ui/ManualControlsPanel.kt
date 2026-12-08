@@ -25,6 +25,9 @@ import kotlin.math.roundToInt
  */
 class ManualControlsPanel(
     private val binding: ActivityMainBinding,
+    initialNrMode: Int = ManualSettings.NR_AUTO,
+    initialEdgeMode: Int = android.hardware.camera2.CameraMetadata.EDGE_MODE_HIGH_QUALITY,
+    private val onProcessingSaved: (nrMode: Int, edgeMode: Int) -> Unit = { _, _ -> },
     private val onSettingsChanged: (ManualSettings) -> Unit,
 ) {
 
@@ -32,8 +35,17 @@ class ManualControlsPanel(
         ISO("ISO"), SHUTTER("S"), EV("EV"), WB("WB"), FOCUS("F"), NR("NR", true), EDGE("SHARP", true)
     }
 
-    var settings = ManualSettings()
+    private var preferredNrMode = initialNrMode
+    private var preferredEdgeMode = initialEdgeMode
+
+    var settings = ManualSettings(
+        noiseReductionMode = initialNrMode,
+        edgeMode = initialEdgeMode,
+    )
         private set
+
+    /** Invoked when a manual parameter slider opens so sibling panels (e.g. filters) can collapse. */
+    var onSliderOpened: (() -> Unit)? = null
 
     private var caps: CameraCapabilities? = null
     private var live: LiveValues? = null
@@ -65,6 +77,7 @@ class ManualControlsPanel(
                     cycleMode(param)
                 } else {
                     selected = if (selected == param) null else param
+                    if (selected != null) onSliderOpened?.invoke()
                     refresh()
                 }
             }
@@ -85,12 +98,12 @@ class ManualControlsPanel(
         isoSteps = capabilities.isoRange?.let(ControlScales::isoSteps) ?: IntArray(0)
         rebuildShutterSteps()
         settings = settings.copy(
-            noiseReductionMode = if (settings.noiseReductionMode == ManualSettings.NR_AUTO) {
+            noiseReductionMode = if (preferredNrMode == ManualSettings.NR_AUTO) {
                 ManualSettings.NR_AUTO
             } else {
-                coerceMode(settings.noiseReductionMode, capabilities.noiseReductionModes)
+                coerceMode(preferredNrMode, capabilities.noiseReductionModes)
             },
-            edgeMode = coerceMode(settings.edgeMode, capabilities.edgeModes),
+            edgeMode = coerceMode(preferredEdgeMode, capabilities.edgeModes),
             evSteps = capabilities.evRange?.let { settings.evSteps.coerceIn(it.lower, it.upper) } ?: 0,
         )
         setChipEnabled(Param.ISO, capabilities.manualExposure)
@@ -113,6 +126,14 @@ class ManualControlsPanel(
         refresh()
     }
 
+    /** Collapses the active manual slider if open. */
+    fun dismissSlider() {
+        if (selected != null) {
+            selected = null
+            refresh()
+        }
+    }
+
     fun onLiveValues(values: LiveValues) {
         live = values
         refreshChips()
@@ -132,16 +153,23 @@ class ManualControlsPanel(
 
     private fun cycleMode(param: Param) {
         val c = caps ?: return
-        settings = when (param) {
-            Param.NR -> settings.copy(
-                noiseReductionMode = next(
+        when (param) {
+            Param.NR -> {
+                val nextNr = next(
                     settings.noiseReductionMode,
                     intArrayOf(ManualSettings.NR_AUTO) + c.noiseReductionModes,
-                ),
-            )
-            Param.EDGE -> settings.copy(edgeMode = next(settings.edgeMode, c.edgeModes))
+                )
+                preferredNrMode = nextNr
+                settings = settings.copy(noiseReductionMode = nextNr)
+            }
+            Param.EDGE -> {
+                val nextEdge = next(settings.edgeMode, c.edgeModes)
+                preferredEdgeMode = nextEdge
+                settings = settings.copy(edgeMode = nextEdge)
+            }
             else -> return
         }
+        onProcessingSaved(preferredNrMode, preferredEdgeMode)
         commit()
     }
 

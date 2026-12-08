@@ -82,9 +82,10 @@ internal class OesCopyProgram {
 internal class CameraInput(private val streamSize: Size, sensorOrientation: Int) {
     val uprightSize: Size = if (sensorOrientation % 180 == 0) streamSize else Size(streamSize.height, streamSize.width)
     val upright = GlTarget()
-    private var oes = 0
+    var oes = 0
+        private set
     private lateinit var texture: SurfaceTexture
-    private val matrix = FloatArray(16)
+    val matrix = FloatArray(16)
     lateinit var surface: Surface
         private set
 
@@ -94,12 +95,12 @@ internal class CameraInput(private val streamSize: Size, sensorOrientation: Int)
     var frames = 0L
         private set
 
-    fun setup(handler: Handler, onFrame: () -> Unit) {
+    fun setup(handler: Handler, allocateUpright: Boolean = true, onFrame: () -> Unit) {
         oes = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oes)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-        upright.allocate(uprightSize)
+        if (allocateUpright) upright.allocate(uprightSize)
         texture = SurfaceTexture(oes).apply {
             setDefaultBufferSize(streamSize.width, streamSize.height)
             setOnFrameAvailableListener({ onFrame() }, handler)
@@ -107,12 +108,17 @@ internal class CameraInput(private val streamSize: Size, sensorOrientation: Int)
         surface = Surface(texture)
     }
 
-    /** Latches the newest frame and copies it upright. */
-    fun update(copy: OesCopyProgram) {
+    /** Latches the newest frame without copying to an intermediate full-res FBO (zero-copy OES path). */
+    fun latchOnly() {
         texture.updateTexImage()
         texture.getTransformMatrix(matrix)
         timestamp = texture.timestamp
         frames++
+    }
+
+    /** Latches the newest frame and copies it upright. */
+    fun update(copy: OesCopyProgram) {
+        latchOnly()
         upright.bind()
         GLES30.glViewport(0, 0, uprightSize.width, uprightSize.height)
         copy.draw(oes, matrix)

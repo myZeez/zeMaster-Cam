@@ -32,7 +32,13 @@ object ExifCopier {
         ExifInterface.TAG_LENS_MODEL,
     )
 
-    fun copy(fromJpeg: ByteArray, toJpeg: ByteArray, scratchDir: File, description: String): ByteArray {
+    fun copy(
+        fromJpeg: ByteArray,
+        toJpeg: ByteArray,
+        scratchDir: File,
+        description: String,
+        orientationOverride: Int? = null,
+    ): ByteArray {
         val source = ExifInterface(ByteArrayInputStream(fromJpeg))
         // ExifInterface can only rewrite a seekable file, not an in-memory buffer.
         val tmp = File.createTempFile("hdr_exif", ".jpg", scratchDir)
@@ -40,6 +46,7 @@ object ExifCopier {
             tmp.writeBytes(toJpeg)
             val target = ExifInterface(tmp)
             TAGS.forEach { tag -> source.getAttribute(tag)?.let { target.setAttribute(tag, it) } }
+            orientationOverride?.let { target.setAttribute(ExifInterface.TAG_ORIENTATION, it.toString()) }
             target.setAttribute(ExifInterface.TAG_SOFTWARE, "zeMaster")
             target.setAttribute(ExifInterface.TAG_IMAGE_DESCRIPTION, description)
             target.saveAttributes()

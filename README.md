@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Aplikasi Kamera Pro Android berbasis Camera2 API + OpenGL ES 3.0 + OpenCV</strong><br/>
-  Dirancang dan di-tuning khusus untuk <strong>Xiaomi 15T Pro (MediaTek Dimensity 9400+)</strong>, serta terbuka sebagai <strong>referensi pengembangan kamera Android universal</strong>.
+  Dirancang dengan profil hardware otomatis (`DeviceProfile`) untuk <strong>Xiaomi 15T Pro (Dimensity 9400+)</strong> &amp; <strong>Redmi Note 14 Pro 5G (Dimensity 7300-Ultra)</strong>, serta terbuka sebagai <strong>referensi pengembangan kamera Android universal</strong>.
 </p>
 
 ---
@@ -24,10 +24,10 @@ Proyek ini dibuat untuk mengatasi keterbatasan kamera bawaan dan kamera pihak ke
 ### Mode Foto
 - **Full-Sensor Capture (JPEG + RAW DNG):** Resolusi penuh sensor (`4096×3072` pada Xiaomi 15T Pro) lengkap dengan *lens shading map* agar file DNG tidak vignetting, plus penyalinan EXIF penuh.
 - **Kontrol Manual Pro:** ISO, Shutter Speed, Exposure Compensation (EV), White Balance (Kelvin dengan matriks kalibrasi warna), Manual Focus (Diopter), Noise Reduction (Auto/Off/Fast/HQ adaptif terhadap ISO), dan Sharpening/Edge Mode.
-- **Bracketed HDR & HDR+ Anti-Ghosting:**
-  - `HDR` (*Natural*): bracket `-6 / -3 / 0 EV` untuk penyelamatan highlight ekstrim (langit, jendela, matahari) sambil menjaga karakter bayangan alami.
-  - `HDR+` (*Bright*): bracket `-6 / -3 / 0 / +2 EV` untuk mengangkat detail shadow gelap.
-  - **Empirical-BTF Per-Pixel Deghosting:** Menggunakan pencocokan CDF histogram (*Brightness Transfer Function*) terhadap frame referensi `EV 0` sebelum *Mertens Exposure Fusion*, sehingga objek bergerak (orang, kendaraan, dedaunan) tetap tajam tanpa bayangan ganda.
+- **Bracketed HDR & HDR+ Anti-Ghosting (Multi-Resolusi Cepat ~1.9 detik + Background Merge):**
+  - `HDR` (*Natural*): bracket 3 frame `-4.5 / -2.0 / 0 EV` untuk penyelamatan highlight ekstrim (langit, jendela, matahari) sambil menjaga karakter bayangan alami.
+  - `HDR+` (*Bright*): bracket 3 frame `-4.0 / 0 / +2.0 EV` untuk mengangkat detail shadow gelap.
+  - **Empirical-BTF Deghosting + Multi-Res Mertens + 16-bit NEON Detail Transfer:** Penjajaran MTB `0.25×`, deghosting CDF histogram + Mertens Fusion di `0.5×`, lalu transfer detail tajam penuh 12.5MP (`Level-0 Laplacian` dari EV0) dalam 4 stripe paralel `CV_16SC3`. Tombol rana langsung terbuka dalam ~150 ms sementara merge & simpan berjalan di background.
   - Hanya menyimpan **1 file hasil HDR** bersih ke galeri (`Pictures/zeMaster`).
 - **MFNR (Multi-Frame Noise Reduction):** Mengambil 6 frame beruntun dengan ISP NR/sharpening dimatikan lalu menggabungkannya dengan registrasi OpenCV untuk foto low-light yang tajam dan minim noise.
 
@@ -81,7 +81,8 @@ Proyek ini dibuat untuk mengatasi keterbatasan kamera bawaan dan kamera pihak ke
 | File | Peran |
 |---|---|
 | `app/src/main/java/com/zeez/zecam/MainActivity.kt` | Orkestrasi UI, lifecycle kamera, pemilihan mode (`0.6–1×`, `1–5×`, `HDR 60p`, `HLOCK`), foto HDR/MFNR, dan galeri |
-| `app/src/main/java/com/zeez/zecam/camera/CameraController.kt` | Abstraksi Camera2 (logical, physical, dual-physical, single-stream 60fps), kontrol manual, face detection, dan ETTR offset |
+| `app/src/main/java/com/zeez/zecam/camera/DeviceProfile.kt` | Deteksi profil perangkat otomatis (`XIAOMI_15T_PRO`, `REDMI_NOTE_14_PRO_5G`, `UNIVERSAL`) sehingga 1 APK berjalan optimal di tiap chipset |
+| `app/src/main/java/com/zeez/zecam/camera/CameraController.kt` | Abstraksi Camera2 (logical, physical, dual-physical, single-stream 60fps, MediaTek HFPS 60fps & Hardware ISP 3DNR), kontrol manual, face detection, dan ETTR offset |
 | `app/src/main/java/com/zeez/zecam/camera/Lens.kt` | Penemuan lensa otomatis dari `physicalCameraIds` dan penghitungan focal length ekuivalen 35 mm |
 | `app/src/main/java/com/zeez/zecam/camera/VideoRecorder.kt` | Encoder HEVC persisten (`MediaCodec.createPersistentInputSurface`) 1080p ~14 Mbps (30p) / ~20 Mbps (60p) + AAC 48 kHz |
 | `app/src/main/java/com/zeez/zecam/gl/DualZoomPipeline.kt` | Pipeline OpenGL ES 3.0 (`highp float`) untuk dual-lens blending, kalibrasi skala optik, TNR, Local Smart HDR, dan output encoder |
@@ -132,6 +133,29 @@ Pengujian dan kalibrasi penuh dilakukan langsung pada perangkat fisik berikut:
 6. **Hardware EIS tidak aktif di dual physical stream:** `CONTROL_VIDEO_STABILIZATION_MODE` diabaikan/tidak berlaku untuk physical stream. Oleh karena itu:
    - Mode `1× 60p` dan `HLOCK` memakai *single-stream* `Device 0` dengan **`CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION`** (zoom dikunci `1×–4×` agar tidak pernah memicu transisi ke UW/Tele 30fps).
    - Mode `0.6–1×` dan `1–5×` memakai **OIS-Safe Band-Pass Gyro EIS + Rolling-Shutter Dewarp** di GPU.
+
+---
+
+## Konfigurasi & Temuan Hardware: Redmi Note 14 Pro 5G
+
+Profil kedua (`DeviceProfile.Id.REDMI_NOTE_14_PRO_5G`) terdeteksi otomatis via `malachite` / `24090RA29G` / `mt6878` dan terverifikasi langsung di perangkat fisik:
+- **Model:** Redmi Note 14 Pro 5G (`24090RA29G` / `malachite_global`, 8 GB RAM)
+- **SoC / GPU:** MediaTek Dimensity 7300-Ultra (`mt6878`) / ARM Mali-G615 MC2 (2 core)
+- **Sensor IMU:** Bosch `bmi260_gyro` + `gravity` @ 200 Hz
+
+### Peta ID Kamera Fisik (`dumpsys media.camera`)
+| Camera ID | Tipe | Lensa / Peran | Resolusi | OIS / EIS | Catatan & Tuning zeMaster |
+|---|---|---|---|---|---|
+| `0` | Public Back | Main `1×` (~23mm, f/1.65) | `4080×3060` (12.5MP) | OIS + HW EIS `[0, 1]` | `aeAvailableTargetFpsRanges` mentok 30fps, tetapi mendukung **MediaTek HFPS 60fps** (`com.mediatek.streamingfeature.hfpsMode = [1]`) + **Hardware ISP 3DNR** (`com.mediatek.nrfeature.3dnrmode = [1]`). Di-tuning ke **`1280×720 @ 60fps`** (~59 fps terkunci mulus) agar P2 ISP & Mali-G615 tidak throttle. |
+| `1` | Public Front | Kamera Depan (f/2.2) | `2592×1944` | HW EIS `[0, 1]` | `1920×1080 @ 30fps` + Hardware 3DNR. |
+| `2` | Hidden Back | Ultra-Wide `0.7×` (~15.5mm, f/2.2) | `3280×2464` (8MP) | Tidak ada OIS | Tersembunyi dari `getCameraIdList()`, dibuka langsung via `extraBackCameraIds = ["2"]`. **PENTING:** meminta `CONTROL_VIDEO_STABILIZATION_MODE_ON` membuat HAL Xiaomi abort (`fwkOpMode:0x9200, roleId:21`) — `noHwEisCameraIds = setOf("2")` otomatis mengalihkan stabilisasi `0.7×` ke **200 Hz Gyro EIS** terkalibrasi `0.7×`. |
+| `3` | Public Back | Macro 2 MP (f/2.4) | `1600×1200` | Tidak | Difilter otomatis oleh `minAuxSensorWidth = 2400`. |
+
+### Optimasi Khusus Dimensity 7300-Ultra & Mali-G615 MC2
+1. **Zero-Copy Direct-OES Single-Pass HDR (`BLIT_OES_HDR_FRAGMENT`):** Menghapus total 2 pass full-res FBO (`OesCopy` + GPU `HDR_TNR`) dan menyerahkan temporal NR ke silikon **MediaTek ISP 3DNR (`3dnrmode = [1]`)** dengan beban GPU 0%. Shader memakai hybrid `highp` UV (nol aliasing) + `mediump` FP16 RGB (2× throughput ALU Mali Valhall).
+2. **Nol GPU→CPU Readback Stall:** Driver Mali Android 16 mengalami freeze ~70 ms pada `glReadPixels`/`glMapBufferRange`. Mode Direct-OES menghitung ETTR & kurva tone langsung dari metadata AE hardware MediaTek (`ISO` + `exposureNs`) dengan **0.00 ms stall**.
+3. **VSync-Free Encode-First:** `eglSwapInterval(0)` + rendering encoder lebih dulu sebelum preview (viewfinder 30 Hz saat rekam 60fps) mengunci `c2.mtk.hevc.encoder` di **~295 frame / 5 detik (~59 fps)** tanpa penurunan FPS berkala.
+4. **360° Horizon Lock (`HLOCK`):** Didukung penuh pada lensa `1×` (Bosch Gyro + Gravity 200 Hz + Hardware OIS/EIS).
 
 ---
 

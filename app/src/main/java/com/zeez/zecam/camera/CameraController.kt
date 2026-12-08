@@ -117,11 +117,31 @@ class CameraController(context: Context) {
     /** Video stabilisation (EIS) on/off; takes effect at the next [select]. */
     var videoStabilizationEnabled = true
 
+    /**
+     * True while software 3D Quaternion Gyro EIS is actively stabilizing the video stream
+     * (e.g. dual physical streams). Disables hardware OIS so the lens stays rigidly locked
+     * to the chassis and the 400 Hz motherboard gyro matches sensor motion 1.000 : 1.000.
+     */
+    @Volatile
+    var softwareGyroEisActive = false
+        private set
+
+    /** Calibrated normalized vertical focal length (f_mm / sensorWidthMm) for 1x portrait video. */
+    var opticalFocalV1x = 0.6578f
+        private set
+
     /** Hardware Video HDR (VHDR) + NPU Video AINR on/off; takes effect at the next [select]. */
     var videoHdrEnabled = false
 
     /** Set true if the HAL refuses hardware VHDR/AINR vendor session keys so we fall back to GPU HDR. */
     var hwVideoHdrRefused = false
+
+    /** Set true if MediaTek HFPS 60fps vendor session key is refused so we fall back cleanly to 30fps. */
+    var hfpsRefused = false
+
+    /** Whether the current video session requested MediaTek HFPS 60fps mode. */
+    var hfps60Requested = false
+        private set
 
     /** Whether the current video session requested hardware VHDR / NPU AINR vendor keys. */
     var hwVhdrRequested = false
@@ -150,8 +170,10 @@ class CameraController(context: Context) {
     // again (5x reads as ~25x), so they are deliberately not used.
     private var openCameraId = "0"
     private var vendorSession = false
-    // Vendor session keys (EIS) of the vendor camera; see applySessionKeys.
+    // Vendor session keys (EIS, HFPS) applied identically to sessionParameters + requests.
     private var vendorKeys: List<VendorKey> = emptyList()
+    // MediaTek hardware ISP 3D Temporal Noise Reduction (per-request key, zero GPU cost).
+    private var mtk3dnrKey: VendorKey? = null
 
     private class VendorKey(val name: String, val apply: (CaptureRequest.Builder) -> Unit)
 
@@ -186,6 +208,8 @@ class CameraController(context: Context) {
 
     @Volatile
     private var physicalResultLogged = false
+    @Volatile
+    private var stabResultLogged = false
     private var failedFrames = 0
 
     // Latest metered values from the preview, used as EV0 for exposure brackets.
@@ -240,6 +264,7 @@ class CameraController(context: Context) {
         initialZoom: Float? = null,
         allowVendorVideo: Boolean = true,
         preferPreviewEis: Boolean = false,
+        disableHwEis: Boolean = false,
     ): Info {
         streamPhysicalId = if (lensMode) selected.physicalId else null
         // 0x8004 is only the 60 fps vendor mode; skipped when single-lens 60fps uses Device 0 + GPU HDR.
@@ -254,6 +279,8 @@ class CameraController(context: Context) {
         hwVhdrRequested = false
         hwAinrRequested = false
         vendorKeys = vendorEis
+        val mtk3dnrModes = charIntArray(chars, VENDOR_AVAILABLE_3DNR_MODES)
+        mtk3dnrKey = if (mtk3dnrModes != null && 1 in mtk3dnrModes) intKey(chars, VENDOR_3DNR_MODE, 1) else null
         vhdrResultKey = findResultIntKey(chars, VENDOR_VHDR_RESULT)
         lastLoggedVhdrResult = -1
         telemetry?.apply {
@@ -286,6 +313,7 @@ class CameraController(context: Context) {
 
         lens = selected
         physicalResultLogged = false
+        stabResultLogged = false
         characteristics = chars
         capabilities = CameraCapabilities.from(chars)
         lensShadingMapSupported = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES)
@@ -300,26 +328,67 @@ class CameraController(context: Context) {
             activeArrayWidth = rect.width().coerceAtLeast(1).toFloat()
             activeArrayHeight = rect.height().coerceAtLeast(1).toFloat()
         }
+        val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val focalMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        if (physSize != null && focalMm != null && physSize.width > 0.5f && focalMm > 0.5f) {
+            opticalFocalV1x = (focalMm / physSize.width).coerceIn(0.30f, 2.5f)
+        }
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-        val fps = if (fpsRanges.any { it.upper == videoFps && it.lower == videoFps }) videoFps else DEFAULT_VIDEO_FPS
-        videoFpsRange = fpsRanges.filter { it.upper == fps }.maxByOrNull { it.lower }
+        val stdFpsSupported = fpsRanges.any { it.upper == videoFps && it.lower == videoFps }
+        val hfpsKey = if (video && !vendorSession && videoFps >= HIGH_VIDEO_FPS && !stdFpsSupported && !hfpsRefused) {
+            hfps60Key(chars)
+        } else {
+            null
+        }
+        hfps60Requested = hfpsKey != null
+        val fps = when {
+            stdFpsSupported -> videoFps
+            hfps60Requested -> HIGH_VIDEO_FPS
+            else -> DEFAULT_VIDEO_FPS
+        }
+        videoFpsRange = if (hfps60Requested) {
+            Range(HIGH_VIDEO_FPS, HIGH_VIDEO_FPS)
+        } else {
+            fpsRanges.filter { it.upper == fps }.maxByOrNull { it.lower }
+        }
         videoFrameNs = 1_000_000_000L / fps
+        if (hfpsKey != null) {
+            vendorKeys = vendorKeys + hfpsKey
+        }
         // Optimal 1080p Full HD across all video modes (1:1 with preview, compact HEVC, fast GPU HDR);
         // photos continue using full sensor resolution (jpegSize / rawSize untouched).
+        // Note: MediaTek HFPS 60fps unlocks 1920x1080@60 via hfpsMode=1 while StreamConfigurationMap
+        // still lists 33.3ms minFrameDuration for regular sessions, so filter at 30fps duration for HFPS.
         val videoSize = if (vendorSession) VENDOR_VIDEO_SIZE else {
-            CameraSizeUtils.chooseVideoSize(map, videoFrameNs, VIDEO_MAX_WIDTH)
+            val sizeQueryNs = if (hfps60Requested) 1_000_000_000L / DEFAULT_VIDEO_FPS else videoFrameNs
+            val profileMaxW = if (fps >= HIGH_VIDEO_FPS) DeviceProfile.current.highFpsVideoMaxWidth else VIDEO_MAX_WIDTH
+            val maxW = if (hfps60Requested) minOf(hfpsMaxWidth(chars), profileMaxW) else profileMaxW
+            CameraSizeUtils.chooseVideoSize(map, sizeQueryNs, maxW)
         }
         val videoPreviewSize = if (vendorSession) VENDOR_VIDEO_SIZE else CameraSizeUtils.choosePreviewSize(map, videoSize)
 
-        oisSupported = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        val logicalOis = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
             ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        val physicalOis = if (!logicalOis && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && streamPhysicalId == null) {
+            chars.physicalCameraIds.any { pid ->
+                runCatching {
+                    cameraManager.getCameraCharacteristics(pid)
+                        .get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                        ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+                }.getOrDefault(false)
+            }
+        } else {
+            false
+        }
+        oisSupported = logicalOis || physicalOis
         val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
-        // Single-lens 1x modes (HDR 60p and 1x Horizon Lock) stay strictly on Main 1x and never
-        // cross UW -> main, so PREVIEW_STABILIZATION stabilizes both preview and recording in hardware.
+        val hwEisBlocked = disableHwEis || openCameraId in DeviceProfile.current.noHwEisCameraIds
+        // Single-lens 1x Horizon Lock uses PREVIEW_STABILIZATION; HDR 60p uses disableHwEis=true
+        // to bypass MediaTek's ~300 ms lookahead EIS buffer and run real-time OIS + 60fps Gyro EIS.
         val usePreviewEis = video && !vendorSession && (fps == HIGH_VIDEO_FPS || preferPreviewEis)
         eisMode = when {
-            !videoStabilizationEnabled || vendorSession -> null
+            !videoStabilizationEnabled || vendorSession || hwEisBlocked -> null
             usePreviewEis && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in eisModes ->
                 CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
@@ -335,13 +404,31 @@ class CameraController(context: Context) {
             fps, zoomRange, Stabilization(oisSupported, eisMode != null || vendorEis.isNotEmpty()),
             vendorSession,
         )
-        Log.d(TAG, "Select ${selected.key}: camera $openCameraId${if (vendorSession) " (vendor video)" else ""}, vendor keys ${vendorKeys.map { it.name }}")
+        Log.d(
+            TAG,
+            "Select ${selected.key}: camera $openCameraId${if (vendorSession) " (vendor video)" else ""}, " +
+                "video=${videoSize}@${fps}fps (hfps=$hfps60Requested, 3dnr=${mtk3dnrKey != null}, ois=$oisSupported, eis=$eisMode), vendor keys ${vendorKeys.map { it.name }}",
+        )
         return info
     }
 
     /** MediaTek's own EIS switches, the vendor camera's working substitute for the standard key. */
     private fun vendorEisKeys(chars: CameraCharacteristics): List<VendorKey> =
         listOfNotNull(intKey(chars, VENDOR_EIS_MODE, 1), intKey(chars, VENDOR_PREVIEW_EIS, 1)).takeIf { it.size == 2 }.orEmpty()
+
+    /** MediaTek HFPS 1080p60 vendor session key (used when standard AE FPS ranges stop at 30fps). */
+    private fun hfps60Key(chars: CameraCharacteristics): VendorKey? {
+        val modes = charIntArray(chars, VENDOR_AVAILABLE_HFPS_MODES) ?: return null
+        if (1 !in modes) return null
+        val maxRes = charIntArray(chars, VENDOR_AVAILABLE_HFPS_MAX_RES)
+        if (maxRes != null && maxRes.size >= 3 && maxRes[2] < HIGH_VIDEO_FPS) return null
+        return intKey(chars, VENDOR_HFPS_MODE, 1)
+    }
+
+    private fun hfpsMaxWidth(chars: CameraCharacteristics): Int {
+        val maxRes = charIntArray(chars, VENDOR_AVAILABLE_HFPS_MAX_RES)
+        return if (maxRes != null && maxRes.isNotEmpty() && maxRes[0] >= 1280) maxRes[0] else VIDEO_MAX_WIDTH
+    }
 
     /**
      * MediaTek hardware Video HDR (staggered/DCG VHDR) + NPU Video AINR session/request keys,
@@ -390,14 +477,31 @@ class CameraController(context: Context) {
     private fun applySessionKeys(builder: CaptureRequest.Builder) {
         if (mode != Mode.VIDEO) return
         videoFpsRange?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-        if (oisSupported) {
-            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
-        }
+        val hwEisActive = (!vendorSession && !dualSession && eisMode != null) ||
+            (vendorSession && videoStabilizationEnabled)
+        // Xiaomi stock camera & Android Camera2 mutual-exclusion rule:
+        //  - When Hardware EIS (PREVIEW_STABILIZATION / ON) is active, set OIS=OFF so MediaTek's
+        //    ISP fuses its 1000 Hz OIS Hall sensor + EIS warp cleanly without OIS fighting EIS.
+        //  - When Software 3D Quaternion Gyro EIS is active (dual streams), set OIS=OFF so the
+        //    lens stays locked to the chassis and the 400 Hz gyro matches pixel motion 1:1.
+        //  - Only enable standalone OIS=ON when both Hardware EIS and Software EIS are OFF.
+        val enableOis = oisSupported && !hwEisActive && !softwareGyroEisActive
+        builder.set(
+            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+            if (enableOis) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF,
+        )
         if (!vendorSession) {
             val eis = if (dualSession) null else eisMode
             builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eis ?: CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         }
         vendorKeys.forEach { it.apply(builder) }
+    }
+
+    /** Toggles standalone OIS live (OFF while software 3D Quaternion EIS runs, ON when EIS is off). */
+    fun updateSoftwareGyroEis(active: Boolean, resubmit: Boolean = true) {
+        if (softwareGyroEisActive == active) return
+        softwareGyroEisActive = active
+        if (resubmit && mode == Mode.VIDEO) submitPreviewRequest()
     }
 
     /** Zoom ratio that frames like [lens]: UW = the widest ratio, front/main = 1x, tele = its factor. */
@@ -566,6 +670,7 @@ class CameraController(context: Context) {
         recorderSurface = null
         mode = Mode.VIDEO
         dualSession = true
+        stabResultLogged = false
 
         session = createSession(
             camera,
@@ -668,10 +773,11 @@ class CameraController(context: Context) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 (if (dualSession) 1f else zoomRatio)?.let { set(CaptureRequest.CONTROL_ZOOM_RATIO, it) }
             }
-            if (oisSupported) {
+            if (oisSupported && mode != Mode.VIDEO) {
                 set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
             }
-            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
+            val skipFdForLite60 = mode == Mode.VIDEO && videoFrameNs <= 20_000_000L && DeviceProfile.current.lightweightGpuOnly
+            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF && !skipFdForLite60) {
                 set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode)
             }
             applySessionKeys(this)
@@ -720,6 +826,10 @@ class CameraController(context: Context) {
             val useFast = previewOnly && nr == CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY && fast in nrModes
             builder.set(CaptureRequest.NOISE_REDUCTION_MODE, if (useFast) fast else nr)
         }
+        // Enable MediaTek hardware ISP 3D Temporal NR in video mode (zero GPU/CPU cost).
+        if (mode == Mode.VIDEO && nr != CaptureRequest.NOISE_REDUCTION_MODE_OFF) {
+            mtk3dnrKey?.apply(builder)
+        }
         val edgeModes = capabilities.edgeModes
         if (s.edgeMode in edgeModes) {
             val fast = CaptureRequest.EDGE_MODE_FAST
@@ -733,8 +843,18 @@ class CameraController(context: Context) {
      * fabric for no visible noise gain (measured on tele: half the fine detail of the main lens
      * at ISO 76), so it only ramps up as noise actually appears.
      */
-    private fun autoNoiseReduction(available: IntArray): Int {
-        val iso = lastIso ?: return CaptureRequest.NOISE_REDUCTION_MODE_FAST
+    private fun autoNoiseReduction(available: IntArray, isoOverride: Int? = null): Int {
+        val iso = isoOverride ?: lastIso ?: return CaptureRequest.NOISE_REDUCTION_MODE_FAST
+        // In Video HDR mode, ETTR pulls exposure down and GPU Smart HDR lifts shadows +2..3.5 stops;
+        // keeping ISP NR at least FAST (never OFF) eliminates shadow speckle before GPU TNR.
+        if (mode == Mode.VIDEO && videoHdrEnabled) {
+            val wanted = if (videoFrameNs <= 20_000_000L || iso < 600) {
+                CaptureRequest.NOISE_REDUCTION_MODE_FAST
+            } else {
+                CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+            }
+            return if (wanted in available) wanted else available.lastOrNull() ?: wanted
+        }
         val wanted = when {
             iso < AUTO_NR_OFF_BELOW_ISO -> CaptureRequest.NOISE_REDUCTION_MODE_OFF
             iso < AUTO_NR_FAST_BELOW_ISO -> CaptureRequest.NOISE_REDUCTION_MODE_FAST
@@ -828,6 +948,19 @@ class CameraController(context: Context) {
                         listener(false, 0.5f, 0.5f, 0.15f, 0.15f)
                     }
                 }
+            }
+            if (!stabResultLogged && mode == Mode.VIDEO) {
+                stabResultLogged = true
+                val logOis = total.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)
+                val logEis = total.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)
+                val physStab = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    total.physicalCameraTotalResults.entries.joinToString { (pid, pr) ->
+                        "$pid:ois=${pr.get(CaptureResult.LENS_OPTICAL_STABILIZATION_MODE)}/eis=${pr.get(CaptureResult.CONTROL_VIDEO_STABILIZATION_MODE)}"
+                    }
+                } else {
+                    ""
+                }
+                Log.d(TAG, "HAL stab result (dual=$dualSession): logical ois=$logOis eis=$logEis, physical=[$physStab]")
             }
             if (zoomRatio != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val active = total.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
@@ -1073,6 +1206,12 @@ class CameraController(context: Context) {
                     if (CaptureRequest.EDGE_MODE_OFF in capabilities.edgeModes) {
                         set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
                     }
+                } else if (s.noiseReductionMode == ManualSettings.NR_AUTO) {
+                    // Match each bracket frame's ISP NR to its own ISO (so +2 EV shadow frames get HQ NR).
+                    val nr = autoNoiseReduction(capabilities.noiseReductionModes, isoOverride = iso)
+                    if (nr in capabilities.noiseReductionModes) {
+                        set(CaptureRequest.NOISE_REDUCTION_MODE, nr)
+                    }
                 }
                 set(CaptureRequest.JPEG_ORIENTATION, orientation)
                 set(CaptureRequest.JPEG_QUALITY, jpegQuality.toByte())
@@ -1177,6 +1316,7 @@ class CameraController(context: Context) {
         recorderSurface = null
         extraTargets = emptyList()
         dualSession = false
+        softwareGyroEisActive = false
         recording = false
         hdrAutoEvSteps = 0
     }
@@ -1218,6 +1358,11 @@ class CameraController(context: Context) {
         private val VENDOR_VIDEO_SIZE = Size(1920, 1080)
         private const val VENDOR_EIS_MODE = "com.mediatek.eisfeature.eismode"
         private const val VENDOR_PREVIEW_EIS = "com.mediatek.eisfeature.previeweis"
+        private const val VENDOR_AVAILABLE_HFPS_MODES = "com.mediatek.streamingfeature.availableHfpsModes"
+        private const val VENDOR_AVAILABLE_HFPS_MAX_RES = "com.mediatek.streamingfeature.availableHfpsMaxResolutions"
+        private const val VENDOR_HFPS_MODE = "com.mediatek.streamingfeature.hfpsMode"
+        private const val VENDOR_AVAILABLE_3DNR_MODES = "com.mediatek.nrfeature.available3dnrmodes"
+        private const val VENDOR_3DNR_MODE = "com.mediatek.nrfeature.3dnrmode"
         private const val VENDOR_AVAILABLE_HDR_VIDEO_MODES = "com.mediatek.hdrfeature.availableHdrModesVideo"
         private const val VENDOR_SESSION_HDR_MODE = "com.mediatek.hdrfeature.SessionParamhdrMode"
         private const val VENDOR_HDR_MODE = "com.mediatek.hdrfeature.hdrMode"

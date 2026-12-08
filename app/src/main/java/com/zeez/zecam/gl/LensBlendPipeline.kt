@@ -1032,21 +1032,21 @@ vec3 applyAppleTone(vec3 c, float envLuma, bool hdrOn) {
     float yOutLin;
     if (hdrOn) {
         float guide = mix(envLuma, ySrgb, 0.12);
-        float shdStops = uEvPull * 1.18 + uShadowLift + 0.20;
-        float midStops = uEvPull * 0.96 + uShadowLift * 0.16;
-        float hiStops = uEvPull * 0.32 - uHiCompress * 0.08;
+        float shdStops = uEvPull * 1.12 + uShadowLift + 0.06;
+        float midStops = uEvPull * 0.90 + uShadowLift * 0.08;
+        float hiStops = uEvPull * 0.24 - uHiCompress * 0.16;
         float wMid = smoothstep(0.08, 0.45, guide);
         float wHi = smoothstep(0.52, 0.88, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
-        float blackProtect = smoothstep(0.014, 0.068, ySrgb);
+        float blackProtect = smoothstep(0.025, 0.105, ySrgb);
         float yHdr = yLin * exp2(stops * blackProtect);
-        float shStart = mix(0.78, 0.68, clamp(uHiCompress, 0.0, 1.0));
+        float shStart = mix(0.76, 0.65, clamp(uHiCompress, 0.0, 1.0));
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        float ySoft = softContrastCurve(yMidSrgb, 0.18, 0.12);
+        float ySoft = softContrastCurve(yMidSrgb, 0.10, 0.04);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
         float ySoft = softContrastCurve(ySrgb, 0.20, 0.10);

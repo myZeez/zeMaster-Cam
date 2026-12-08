@@ -1106,10 +1106,10 @@ class DualZoomPipeline(
 
                 // Open dark shadows naturally & keep highlights smooth (prevents crushed backlit silhouettes).
                 val faceBacklightBonus = if (targetFaceDetected && (clipPct > 2.5f || p95Norm > 0.86f)) 0.06f else 0f
-                val targetLift = ((0.27f - p05Norm) * 1.18f + (0.48f - meanNorm).coerceAtLeast(0f) * 0.38f + faceBacklightBonus)
-                    .coerceIn(0.14f, 0.42f)
-                val targetCompress = ((p95Norm - 0.58f) * 0.88f + (clipPct / 100f) * 0.90f)
-                    .coerceIn(0.14f, 0.48f)
+                val targetLift = ((0.24f - p05Norm) * 1.10f + (0.45f - meanNorm).coerceAtLeast(0f) * 0.34f + faceBacklightBonus)
+                    .coerceIn(0.06f, 0.36f)
+                val targetCompress = ((p95Norm - 0.56f) * 0.92f + (clipPct / 100f) * 0.95f)
+                    .coerceIn(0.16f, 0.52f)
                 smoothShadowLift += (targetLift - smoothShadowLift) * TONE_SMOOTH_ALPHA
                 smoothHiCompress += (targetCompress - smoothHiCompress) * TONE_SMOOTH_ALPHA
 
@@ -1827,25 +1827,25 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.22, 0.54, ySrgb);
             faceFill = pMask * darkFace * (0.16 + 0.36 * backlightCtx);
         }
-        float shdStops = uEvPull * 1.18 + uShadowLift + 0.20 + faceFill;
-        float midStops = uEvPull * 0.96 + uShadowLift * 0.16 + faceFill * 0.35;
-        float hiStops = uEvPull * 0.32 - uHiCompress * 0.08;
+        float shdStops = uEvPull * 1.12 + uShadowLift + 0.06 + faceFill;
+        float midStops = uEvPull * 0.90 + uShadowLift * 0.08 + faceFill * 0.30;
+        float hiStops = uEvPull * 0.24 - uHiCompress * 0.16;
         float wMid = smoothstep(0.08, 0.45, guide);
         float wHi = smoothstep(0.52, 0.88, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
 
-        // Protect the bottom 8-bit noise floor (~4/255) so sensor black noise stays clean & dark.
-        float blackProtect = smoothstep(0.014, 0.068, ySrgb);
+        // Lock deep blacks (black hair/cables) clean & non-milky while lifting true shadow detail.
+        float blackProtect = smoothstep(0.025, 0.105, ySrgb);
         float yHdr = yLin * exp2(stops * blackProtect);
 
-        // Smooth BT.2390-style scalar luminance highlight shoulder (clean bright sky & windows).
-        float shStart = mix(0.78, 0.68, clamp(uHiCompress, 0.0, 1.0));
+        // Smooth BT.2390-style scalar luminance highlight shoulder (clean bright sky & LEDs).
+        float shStart = mix(0.76, 0.65, clamp(uHiCompress, 0.0, 1.0));
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        float ySoft = softContrastCurve(yMidSrgb, 0.18, 0.12);
+        float ySoft = softContrastCurve(yMidSrgb, 0.10, 0.04);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
         // SDR: gentle latitude expansion + open shadows to counter MediaTek's harsh S-curve.
@@ -2050,23 +2050,23 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.22, 0.54, ySrgb);
             faceFill = pMask * darkFace * (0.16 + 0.36 * backlightCtx);
         }
-        float shdStops = uEvPull * 1.18 + uShadowLift + 0.20 + faceFill;
-        float midStops = uEvPull * 0.96 + uShadowLift * 0.16 + faceFill * 0.35;
-        float hiStops = uEvPull * 0.32 - uHiCompress * 0.08;
+        float shdStops = uEvPull * 1.12 + uShadowLift + 0.06 + faceFill;
+        float midStops = uEvPull * 0.90 + uShadowLift * 0.08 + faceFill * 0.30;
+        float hiStops = uEvPull * 0.24 - uHiCompress * 0.16;
         float wMid = smoothstep(0.08, 0.45, guide);
         float wHi = smoothstep(0.52, 0.88, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
 
-        float blackProtect = smoothstep(0.014, 0.068, ySrgb);
+        float blackProtect = smoothstep(0.025, 0.105, ySrgb);
         float yHdr = yLin * exp2(stops * blackProtect);
 
-        float shStart = mix(0.78, 0.68, clamp(uHiCompress, 0.0, 1.0));
+        float shStart = mix(0.76, 0.65, clamp(uHiCompress, 0.0, 1.0));
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0002) ? pow(clamp(yHdr, 0.0002, 1.0), 0.45454545) : 0.0;
-        float ySoft = softContrastCurve(yMidSrgb, 0.18, 0.12);
+        float ySoft = softContrastCurve(yMidSrgb, 0.10, 0.04);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
         float ySoft = softContrastCurve(ySrgb, 0.20, 0.10);

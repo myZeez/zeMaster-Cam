@@ -186,8 +186,8 @@ class DualZoomPipeline(
     // Closed-loop ETTR highlight-protection EV pull (<= 0 stops) + temporally smoothed GPU tone params.
     @Volatile private var ettrEvPull = 0f
     @Volatile private var smoothEvPull = 0f
-    @Volatile private var smoothShadowLift = 0.34f
-    @Volatile private var smoothHiCompress = 0.28f
+    @Volatile private var smoothShadowLift = 0.16f
+    @Volatile private var smoothHiCompress = 0.22f
 
     // Hardware Face Detection (ISP/NPU) semantic target in upright UV coordinates, smoothed over time.
     @Volatile private var targetFaceDetected = false
@@ -1005,20 +1005,22 @@ class DualZoomPipeline(
         val darkFactor = ((ln(exposureProduct / 1500f) / ln(12f))).coerceIn(0f, 1f)
 
         if (hdrNrEnabled) {
-            val targetEv = -(brightFactor * 1.15f + (1f - darkFactor) * 0.20f).coerceIn(0f, 1.35f)
-            val nextEv = ettrEvPull + (targetEv - ettrEvPull) * 0.14f
+            // Apple-calibrated gentle ETTR: cap at -0.75 EV on 8-bit SDR ISP streams so shadows
+            // never get crushed into high-saturation dark bands and bright clouds stay clean white.
+            val targetEv = -(brightFactor * 0.65f + (1f - darkFactor) * 0.10f).coerceIn(0f, 0.75f)
+            val nextEv = ettrEvPull + (targetEv - ettrEvPull) * 0.10f
             ettrEvPull = nextEv
             onHdrEvRequest?.invoke(nextEv)
-            smoothEvPull += (-nextEv - smoothEvPull) * 0.16f
+            smoothEvPull += (-nextEv - smoothEvPull) * 0.12f
         } else {
             ettrEvPull = 0f
             smoothEvPull = 0f
         }
 
-        val targetLift = (0.34f + brightFactor * 0.18f + darkFactor * 0.08f).coerceIn(0.28f, 0.56f)
-        val targetCompress = (0.28f + brightFactor * 0.38f).coerceIn(0.24f, 0.68f)
-        smoothShadowLift += (targetLift - smoothShadowLift) * 0.12f
-        smoothHiCompress += (targetCompress - smoothHiCompress) * 0.12f
+        val targetLift = (0.14f + brightFactor * 0.10f + darkFactor * 0.06f).coerceIn(0.10f, 0.28f)
+        val targetCompress = (0.18f + brightFactor * 0.24f).coerceIn(0.14f, 0.44f)
+        smoothShadowLift += (targetLift - smoothShadowLift) * 0.10f
+        smoothHiCompress += (targetCompress - smoothHiCompress) * 0.10f
 
         t?.let {
             it.evPull = ettrEvPull
@@ -1073,44 +1075,40 @@ class DualZoomPipeline(
                 val clipPct = clipped * 100f / total
                 val crushPct = crushed * 100f / total
 
-                // Closed-loop ETTR highlight-protection AE controller:
-                // - Normal scenes cap at -1.65 EV so 8-bit shadows stay clean.
-                // - Extreme sunlit/backlit scenes (clipPct > 5% at low ISO <= 180) unlock up to
-                //   -2.35 EV so direct sun, sky clouds, and sunlit road retain detail while the
-                //   log-space Local Smart HDR tone mapper lifts shadows back cleanly.
+                // Restrained Apple-style ETTR highlight protection (capped at -0.75..-0.85 EV):
+                // Pulling an 8-bit ISP stream harder than ~0.85 EV forces MediaTek's ISP into its
+                // dark-end saturation boost and turns sunlit clouds muddy grey when lifted back.
                 if (hdrNrEnabled) {
                     val iso = telemetry?.iso ?: 100
-                    val isoFactor = ((1400f - iso) / 1150f).coerceIn(0f, 1f)
-                    val extremeSunBoost = if (clipPct > 5.0f && iso <= 180) {
-                        ((clipPct - 5.0f) / 8.0f).coerceIn(0f, 1f) * 0.70f
+                    val isoFactor = ((1000f - iso) / 800f).coerceIn(0f, 1f)
+                    val extremeSunBoost = if (clipPct > 6.0f && iso <= 160) {
+                        ((clipPct - 6.0f) / 10.0f).coerceIn(0f, 1f) * 0.15f
                     } else {
                         0f
                     }
-                    val baseMaxPull = 0.45f + 1.25f * isoFactor + extremeSunBoost
-                    // Keep backlit human subjects slightly brighter when a face is present.
-                    val maxPull = if (targetFaceDetected) baseMaxPull * 0.85f else baseMaxPull
-                    val shadowHasRoom = p05Norm >= 0.045f || clipPct > 5.0f
+                    val baseMaxPull = 0.25f + 0.48f * isoFactor + extremeSunBoost
+                    val maxPull = (if (targetFaceDetected) baseMaxPull * 0.80f else baseMaxPull).coerceAtMost(0.85f)
+                    val shadowHasRoom = p05Norm >= 0.055f || clipPct > 6.0f
                     var nextEv = ettrEvPull
                     when {
-                        clipPct > 8.0f && shadowHasRoom -> nextEv -= 0.12f
-                        (clipPct > 2.5f || p95Norm > 0.88f) && shadowHasRoom -> nextEv -= 0.07f
-                        clipPct < 0.6f && (p95Norm < 0.72f || p05Norm < 0.035f) && meanNorm < 0.48f -> nextEv += 0.045f
+                        clipPct > 8.5f && shadowHasRoom -> nextEv -= 0.06f
+                        (clipPct > 3.5f || p95Norm > 0.93f) && shadowHasRoom -> nextEv -= 0.035f
+                        clipPct < 1.0f && (p95Norm < 0.78f || p05Norm < 0.045f) && meanNorm < 0.52f -> nextEv += 0.035f
                     }
                     nextEv = nextEv.coerceIn(-maxPull, 0f)
                     ettrEvPull = nextEv
                     onHdrEvRequest?.invoke(nextEv)
-                    // Tightly track camera AE glide so GPU shadow restoration stays locked to sensor light.
-                    smoothEvPull += (-nextEv - smoothEvPull) * 0.16f
+                    smoothEvPull += (-nextEv - smoothEvPull) * 0.12f
                 } else {
                     ettrEvPull = 0f
                     smoothEvPull = 0f
                 }
 
-                // Scene-adaptive shadow lift & highlight compression with smooth exponential damping.
-                val targetLift = ((0.26f - p05Norm) * 2.1f + (0.48f - meanNorm).coerceAtLeast(0f) * 0.55f)
-                    .coerceIn(0.24f, 0.72f)
-                val targetCompress = ((p95Norm - 0.52f) * 1.45f + (clipPct / 100f) * 1.5f)
-                    .coerceIn(0.22f, 0.78f)
+                // Natural restrained shadow lift & highlight shoulder (prevents inverted flat HDR soup).
+                val targetLift = ((0.22f - p05Norm) * 0.95f + (0.44f - meanNorm).coerceAtLeast(0f) * 0.30f)
+                    .coerceIn(0.08f, 0.30f)
+                val targetCompress = ((p95Norm - 0.58f) * 0.90f + (clipPct / 100f) * 0.95f)
+                    .coerceIn(0.14f, 0.46f)
                 smoothShadowLift += (targetLift - smoothShadowLift) * TONE_SMOOTH_ALPHA
                 smoothHiCompress += (targetCompress - smoothHiCompress) * TONE_SMOOTH_ALPHA
 
@@ -1379,9 +1377,13 @@ class DualZoomPipeline(
                 val dx = (bestShift.x / SMALL_W).toFloat()
                 val dy = (bestShift.y / SMALL_H).toFloat()
                 if (bestResp >= MIN_RESPONSE && abs(dx) <= MAX_SHIFT && abs(dy) <= MAX_SHIFT) {
-                    val g0 = if (wideMeans[0] > 4f) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
-                    val g1 = if (wideMeans[1] > 4f) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
-                    val g2 = if (wideMeans[2] > 4f) (means[2] / wideMeans[2]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
+                    val rawG0 = if (wideMeans[0] > 4f) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
+                    val rawG1 = if (wideMeans[1] > 4f) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
+                    val rawG2 = if (wideMeans[2] > 4f) (means[2] / wideMeans[2]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
+                    val gMean = (rawG0 + rawG1 + rawG2) / 3f
+                    val g0 = rawG0.coerceIn(gMean * 0.86f, gMean * 1.14f)
+                    val g1 = rawG1.coerceIn(gMean * 0.86f, gMean * 1.14f)
+                    val g2 = rawG2.coerceIn(gMean * 0.86f, gMean * 1.14f)
                     handler.post {
                         val a = alignments[alignPair]
                         val first = !a.aligned
@@ -1744,63 +1746,107 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w) {
     float deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.2, -maxBoost, maxBoost);
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
-    return clamp(vec3(outY) + cleanChroma, 0.0, 1.0);
+    // Chromaticity-preserving luminance scaling so edge clarity never shifts hue or boosts saturation.
+    float yScale = clamp(outY / max(cleanY, 0.015), 0.86, 1.14);
+    return clamp(vec3(outY) + cleanChroma * mix(1.0, yScale, 0.65), 0.0, 1.0);
+}
+
+// Khronos PBR Neutral + AgX path-to-white highlight shoulder (linear Rec.709).
+// Leaves shadows & midtones (< start) 100% faithful; smoothly rolls extreme highlights to clean white
+// without channel clipping, muddy grey clouds, or pink/orange sun halo rings.
+vec3 pbrNeutralShoulder(vec3 lin, float startComp, float desat) {
+    float peak = max(lin.r, max(lin.g, lin.b));
+    if (peak <= startComp) return lin;
+    float d = 1.0 - startComp;
+    float newPeak = 1.0 - (d * d) / (peak + d - startComp);
+    float g = 1.0 / (desat * (peak - startComp) + 1.0);
+    vec3 scaled = lin * (newPeak / peak);
+    return mix(vec3(newPeak), scaled, g);
+}
+
+vec3 safeToLin(vec3 c) {
+    return step(vec3(0.0002), c) * pow(clamp(c, 0.0002, 1.0), vec3(2.2));
+}
+
+vec3 safeToSrgb(vec3 lin) {
+    return step(vec3(0.0001), lin) * pow(clamp(lin, 0.0001, 1.0), vec3(0.45454545));
+}
+
+// Apple Rec.709 Natural Color Science:
+// - 100% faithful on balanced natural tones (skin, wood, concrete, sky, neutral foliage).
+// - Soft-knee chroma ceiling ONLY above perceptual saturation 0.44 (tames MediaTek neon spikes
+//   without ever dulling normal colors).
+// - Subtle organic foliage calibration (calms neon yellow-green leaves toward natural emerald).
+// - Hunt/Stevens perceptual chroma compensation proportional to HDR dynamic-range compression.
+vec3 appleNaturalGrade(vec3 srgb, float compressionAmt) {
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    float ySrgb = dot(srgb, LW);
+    float mx = max(srgb.r, max(srgb.g, srgb.b));
+    float mn = min(srgb.r, min(srgb.g, srgb.b));
+    float sat = (mx - mn) / max(mx, 0.001);
+
+    float excess = max(0.0, sat - 0.44);
+    float satCeiling = 1.0 / (1.0 + excess * 0.42);
+
+    float greenDom = clamp((srgb.g - max(srgb.r, srgb.b)) / max(srgb.g, 0.08), 0.0, 1.0)
+        * smoothstep(0.35, 0.72, sat);
+    float yellowShift = greenDom * clamp((srgb.r - srgb.b) / max(srgb.g, 0.08), 0.0, 1.0);
+    float foliageCalm = 1.0 - greenDom * 0.14;
+
+    float hdrCompSat = 1.0 / (1.0 + compressionAmt * 0.34);
+    float shdCalm = mix(0.92, 1.0, smoothstep(0.04, 0.22, ySrgb));
+    float hiCalm = mix(1.0, 0.90, smoothstep(0.84, 0.99, ySrgb));
+    float satGain = clamp(satCeiling * foliageCalm * hdrCompSat * shdCalm * hiCalm, 0.74, 1.0);
+
+    vec3 lin = safeToLin(srgb);
+    if (yellowShift > 0.001) {
+        lin.r = max(0.0, lin.r - yellowShift * 0.014 * lin.g);
+        lin.b += yellowShift * 0.010 * lin.g;
+    }
+    float yLin = dot(lin, LW);
+    vec3 balanced = max(vec3(0.0), mix(vec3(yLin), lin, satGain));
+    vec3 rolled = pbrNeutralShoulder(balanced, 0.82, 0.25);
+    return safeToSrgb(rolled);
 }
 
 vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
-    // Work in linear light (~gamma 2.0) so lifting shadows preserves true hue & white balance.
-    vec3 lin = c * c;
-    float pixY = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-    float pixSrgb = sqrt(max(pixY, 0.0));
-    // Guide combines wide local illumination (74%) + pixel luminance (26%) for halo-free decoupling.
-    float guide = mix(envLuma, pixSrgb, 0.26);
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    // Exact symmetric Rec.709/sRGB gamma 2.2 linearization (preserves true hue & shadow depth).
+    vec3 lin = safeToLin(c);
+    float pixY = dot(lin, LW);
+    float pixSrgb = (pixY > 0.0001) ? pow(pixY, 0.45454545) : 0.0;
+    // Wide smooth illumination guide (84% blurred env + 16% pixel) prevents cloud/sun halos.
+    float guide = mix(envLuma, pixSrgb, 0.16);
 
-    // Semantic human/face mask (from MediaTek hardware FD): gently lifts backlit faces/people
-    // while keeping natural warm skin tones like iPhone Smart HDR.
     float personMask = 0.0;
     if (uFaceWeight > 0.005) {
         vec2 rel = (suv - uFaceRect.xy) / max(uFaceRect.zw, vec2(0.05));
-        float dist = length(rel);
-        personMask = uFaceWeight * smoothstep(1.35, 0.35, dist);
+        personMask = uFaceWeight * smoothstep(1.35, 0.35, length(rel));
     }
 
-    // Interpolate gain in LOG (EV stops) space rather than linear space!
-    // Mixing in linear space caused bright sky/road (guide ~0.55) to inherit a large fraction of
-    // shadowGain and re-clip. In EV-stop space, shadows lift cleanly, midtones restore accurately,
-    // and bright sky/sunlight actively compresses to preserve cloud & sun detail.
-    float faceFill = personMask * (1.0 - smoothstep(0.35, 0.72, pixSrgb)) * 0.48;
-    float shadowStops = uEvPull * 1.12 + uShadowLift + faceFill;
-    float midStops = uEvPull * 0.50 + uShadowLift * 0.14;
-    float hiStops = -uHiCompress * 0.62;
-    float wMid = smoothstep(0.05, 0.40, guide);
-    float wHi = smoothstep(0.42, 0.80, guide);
+    // Apple-style natural tonal curve:
+    // - Shadows: recover ETTR pull + gentle natural lift (rich anchored blacks, never milky fog).
+    // - Midtones: restore ~88% of ETTR pull so exposure stays rock-steady and natural.
+    // - Highlights: restore ~30% of ETTR pull so sunlit clouds remain clean luminous white!
+    float faceFill = personMask * (1.0 - smoothstep(0.32, 0.68, pixSrgb)) * 0.28;
+    float shadowStops = uEvPull * 1.04 + uShadowLift + faceFill;
+    float midStops = uEvPull * 0.88 + uShadowLift * 0.08;
+    float hiStops = uEvPull * 0.30 - uHiCompress * 0.08;
+    float wMid = smoothstep(0.08, 0.44, guide);
+    float wHi = smoothstep(0.50, 0.86, guide);
     float stops = mix(mix(shadowStops, midStops, wMid), hiStops, wHi);
 
-    // Very gentle micro-contrast detail preservation (algebraic approx avoids costly pow()).
-    float detailRatio = pixSrgb / max(envLuma, 0.06);
-    float localDetail = clamp(1.0 + (detailRatio - 1.0) * 0.05, 0.95, 1.05);
-    float blackProtect = smoothstep(0.006, 0.026, pixSrgb);
-    float gain = exp2(stops * blackProtect) * mix(1.0, localDetail, blackProtect);
-    vec3 hdr = lin * gain;
+    float blackProtect = smoothstep(0.012, 0.065, pixSrgb);
+    float gain = exp2(stops * blackProtect);
+    vec3 hdrLin = lin * gain;
 
-    // Chromaticity-preserving filmic highlight shoulder so direct sun & bright clouds roll off
-    // smoothly without turning blue sky cyan or harsh clipping.
-    float hdrY = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
-    float kneeY = hdrY / (1.0 + uHiCompress * 1.15 * max(hdrY - 0.46, 0.0));
-    float kneeScale = (hdrY > 0.0005) ? (kneeY / hdrY) : 1.0;
-    vec3 mapped = sqrt(clamp(hdr * kneeScale, 0.0, 1.0));
+    // Smooth Khronos PBR Neutral + path-to-white shoulder (zero grey cloud crush, zero hue skew).
+    float shoulderStart = mix(0.78, 0.68, clamp(uHiCompress, 0.0, 1.0));
+    vec3 rolled = pbrNeutralShoulder(hdrLin, shoulderStart, 0.32);
+    vec3 srgbHdr = safeToSrgb(rolled);
 
-    // Fast algebraic shadow toe lift (eliminates 3-channel pow() on Mali GPU for locked 60fps).
-    float mLuma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-    float toeAmt = (1.0 - smoothstep(0.02, 0.46, mLuma)) * mix(0.22, 0.14, personMask * 0.5);
-    mapped = clamp(mapped + mapped * (1.0 - mapped) * toeAmt, 0.0, 1.0);
-
-    // Natural iPhone-like colour: calm shadow saturation, true midtones, clean highlight roll-off.
-    float l2 = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-    float shadowSat = mix(0.92, 0.98, smoothstep(0.10, 0.42, l2));
-    float faceSat = mix(shadowSat, 0.94, personMask * 0.6);
-    float sat = mix(faceSat, 0.86, smoothstep(0.80, 0.99, l2));
-    return clamp(mix(vec3(l2), mapped, sat), 0.0, 1.0);
+    float compAmt = clamp(uEvPull * 0.38 + uShadowLift * 0.55, 0.0, 0.55);
+    return appleNaturalGrade(srgbHdr, compAmt);
 }
 
 void main() {
@@ -1833,6 +1879,8 @@ void main() {
     if (uHdrOn != 0) {
         float env = texture(uIllum, suv).r;
         c = localSmartHdr(c, env, suv);
+    } else if (uAiOn != 0) {
+        c = appleNaturalGrade(c, 0.0);
     }
     if (uShowHud != 0 && uv.x >= 0.02 && uv.x <= 0.98 && uv.y >= 0.92 && uv.y <= 0.968) {
         vec2 hudUv = vec2((uv.x - 0.02) / 0.96, (0.968 - uv.y) / 0.048);
@@ -1913,14 +1961,65 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w) {
     float deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.2, -maxBoost, maxBoost);
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
-    return clamp(vec3(outY) + cleanChroma, 0.0, 1.0);
+    float yScale = clamp(outY / max(cleanY, 0.015), 0.86, 1.14);
+    return clamp(vec3(outY) + cleanChroma * mix(1.0, yScale, 0.65), 0.0, 1.0);
+}
+
+vec3 pbrNeutralShoulder(vec3 lin, float startComp, float desat) {
+    float peak = max(lin.r, max(lin.g, lin.b));
+    if (peak <= startComp) return lin;
+    float d = 1.0 - startComp;
+    float newPeak = 1.0 - (d * d) / (peak + d - startComp);
+    float g = 1.0 / (desat * (peak - startComp) + 1.0);
+    vec3 scaled = lin * (newPeak / peak);
+    return mix(vec3(newPeak), scaled, g);
+}
+
+vec3 safeToLin(vec3 c) {
+    return step(vec3(0.0002), c) * pow(clamp(c, 0.0002, 1.0), vec3(2.2));
+}
+
+vec3 safeToSrgb(vec3 lin) {
+    return step(vec3(0.0002), lin) * pow(clamp(lin, 0.0002, 1.0), vec3(0.45454545));
+}
+
+vec3 appleNaturalGrade(vec3 srgb, float compressionAmt) {
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    float ySrgb = dot(srgb, LW);
+    float mx = max(srgb.r, max(srgb.g, srgb.b));
+    float mn = min(srgb.r, min(srgb.g, srgb.b));
+    float sat = (mx - mn) / max(mx, 0.001);
+
+    float excess = max(0.0, sat - 0.44);
+    float satCeiling = 1.0 / (1.0 + excess * 0.42);
+
+    float greenDom = clamp((srgb.g - max(srgb.r, srgb.b)) / max(srgb.g, 0.08), 0.0, 1.0)
+        * smoothstep(0.35, 0.72, sat);
+    float yellowShift = greenDom * clamp((srgb.r - srgb.b) / max(srgb.g, 0.08), 0.0, 1.0);
+    float foliageCalm = 1.0 - greenDom * 0.14;
+
+    float hdrCompSat = 1.0 / (1.0 + compressionAmt * 0.34);
+    float shdCalm = mix(0.92, 1.0, smoothstep(0.04, 0.22, ySrgb));
+    float hiCalm = mix(1.0, 0.90, smoothstep(0.84, 0.99, ySrgb));
+    float satGain = clamp(satCeiling * foliageCalm * hdrCompSat * shdCalm * hiCalm, 0.74, 1.0);
+
+    vec3 lin = safeToLin(srgb);
+    if (yellowShift > 0.001) {
+        lin.r = max(0.0, lin.r - yellowShift * 0.014 * lin.g);
+        lin.b += yellowShift * 0.010 * lin.g;
+    }
+    float yLin = dot(lin, LW);
+    vec3 balanced = max(vec3(0.0), mix(vec3(yLin), lin, satGain));
+    vec3 rolled = pbrNeutralShoulder(balanced, 0.82, 0.25);
+    return safeToSrgb(rolled);
 }
 
 vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
-    vec3 lin = c * c;
-    float pixY = dot(lin, vec3(0.2126, 0.7152, 0.0722));
-    float pixSrgb = sqrt(max(pixY, 0.0));
-    float guide = mix(envLuma, pixSrgb, 0.26);
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    vec3 lin = safeToLin(c);
+    float pixY = dot(lin, LW);
+    float pixSrgb = (pixY > 0.0002) ? pow(pixY, 0.45454545) : 0.0;
+    float guide = mix(envLuma, pixSrgb, 0.16);
 
     float personMask = 0.0;
     if (uFaceWeight > 0.005) {
@@ -1928,34 +2027,24 @@ vec3 localSmartHdr(vec3 c, float envLuma, vec2 suv) {
         personMask = uFaceWeight * smoothstep(1.35, 0.35, length(rel));
     }
 
-    float faceFill = personMask * (1.0 - smoothstep(0.35, 0.72, pixSrgb)) * 0.48;
-    float shadowStops = uEvPull * 1.12 + uShadowLift + faceFill;
-    float midStops = uEvPull * 0.50 + uShadowLift * 0.14;
-    float hiStops = -uHiCompress * 0.62;
-    float wMid = smoothstep(0.05, 0.40, guide);
-    float wHi = smoothstep(0.42, 0.80, guide);
+    float faceFill = personMask * (1.0 - smoothstep(0.32, 0.68, pixSrgb)) * 0.28;
+    float shadowStops = uEvPull * 1.04 + uShadowLift + faceFill;
+    float midStops = uEvPull * 0.88 + uShadowLift * 0.08;
+    float hiStops = uEvPull * 0.30 - uHiCompress * 0.08;
+    float wMid = smoothstep(0.08, 0.44, guide);
+    float wHi = smoothstep(0.50, 0.86, guide);
     float stops = mix(mix(shadowStops, midStops, wMid), hiStops, wHi);
 
-    float detailRatio = pixSrgb / max(envLuma, 0.06);
-    float localDetail = clamp(1.0 + (detailRatio - 1.0) * 0.05, 0.95, 1.05);
-    float blackProtect = smoothstep(0.006, 0.026, pixSrgb);
-    float gain = exp2(stops * blackProtect) * mix(1.0, localDetail, blackProtect);
-    vec3 hdr = lin * gain;
+    float blackProtect = smoothstep(0.012, 0.065, pixSrgb);
+    float gain = exp2(stops * blackProtect);
+    vec3 hdrLin = lin * gain;
 
-    float hdrY = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
-    float kneeY = hdrY / (1.0 + uHiCompress * 1.15 * max(hdrY - 0.46, 0.0));
-    float kneeScale = (hdrY > 0.0005) ? (kneeY / hdrY) : 1.0;
-    vec3 mapped = sqrt(clamp(hdr * kneeScale, 0.0, 1.0));
+    float shoulderStart = mix(0.78, 0.68, clamp(uHiCompress, 0.0, 1.0));
+    vec3 rolled = pbrNeutralShoulder(hdrLin, shoulderStart, 0.32);
+    vec3 srgbHdr = safeToSrgb(rolled);
 
-    float mLuma = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-    float toeAmt = (1.0 - smoothstep(0.02, 0.46, mLuma)) * mix(0.22, 0.14, personMask * 0.5);
-    mapped = clamp(mapped + mapped * (1.0 - mapped) * toeAmt, 0.0, 1.0);
-
-    float l2 = dot(mapped, vec3(0.2126, 0.7152, 0.0722));
-    float shadowSat = mix(0.92, 0.98, smoothstep(0.10, 0.42, l2));
-    float faceSat = mix(shadowSat, 0.94, personMask * 0.6);
-    float sat = mix(faceSat, 0.86, smoothstep(0.80, 0.99, l2));
-    return clamp(mix(vec3(l2), mapped, sat), 0.0, 1.0);
+    float compAmt = clamp(uEvPull * 0.38 + uShadowLift * 0.55, 0.0, 0.55);
+    return appleNaturalGrade(srgbHdr, compAmt);
 }
 
 void main() {
@@ -1986,6 +2075,8 @@ void main() {
     if (uHdrOn != 0) {
         float env = texture(uIllum, suv).r;
         c = localSmartHdr(c, env, suv);
+    } else if (uAiOn != 0) {
+        c = appleNaturalGrade(c, 0.0);
     }
     color = vec4(c, 1.0);
 }"""

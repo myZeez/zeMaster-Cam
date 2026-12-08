@@ -985,12 +985,11 @@ object NpuPhotoEnhancer {
     }
 
     /**
-     * Apple Rec.709 Natural Color Stabilization for photos (fast 4-stripe LUT pass, ~18 ms on 12MP):
-     *  - Normal/natural tones (`sRGB sat <= 0.48`, including skin, walls, wood, neutral sky) stay
-     *    100% faithful without ever looking dull or washed out.
-     *  - Extreme over-cooked primaries (`sat > 0.48`, especially neon yellow-green foliage) get a
-     *    smooth soft-knee ceiling in linear luminance-preserving space, plus a gentle PBR-Neutral
-     *    path-to-white highlight shoulder above 0.85 linear so bright clouds/highlights stay pure.
+     * Zero-hue-shift Apple Rec.709 Natural Color Stabilization for photos (~18 ms on 12MP):
+     *  - Leaves all balanced natural colors (`sat <= 0.70`, including red shirts, skin tones,
+     *    walls, and skies) 100% faithful with 0.00 deg hue drift.
+     *  - Softly relaxes harsh ISP contrast & tames ONLY extreme clipped neon saturation (`sat > 0.70`)
+     *    in luminance-preserving linear space before any optional Fuji/Leica LUT is applied.
      */
     private suspend fun applyAppleNaturalColorBalance(bgr: Mat) = coroutineScope {
         val toLin = srgbToLinLut
@@ -1016,46 +1015,17 @@ object NpuPhotoEnhancer {
                         val mx = maxOf(rI, gI, bI)
                         val mn = minOf(rI, gI, bI)
                         val sat = if (mx > 4) (mx - mn).toFloat() / mx.toFloat() else 0f
-                        val isHigh = mx >= 234 // >= ~0.83 linear highlight shoulder check
 
-                        if (sat > 0.48f || isHigh) {
+                        if (sat > 0.70f) {
                             var rL = toLin[rI]
                             var gL = toLin[gI]
                             var bL = toLin[bI]
-
-                            val excess = (sat - 0.48f).coerceAtLeast(0f)
-                            val satCeil = 1f / (1f + excess * 0.36f)
-                            var foliageCalm = 1f
-                            if (gI > rI && gI > bI && sat > 0.45f) {
-                                val gDom = ((gI - max(rI, bI)).toFloat() / gI.coerceAtLeast(20)).coerceIn(0f, 1f)
-                                val satRamp = ((sat - 0.45f) / 0.35f).coerceIn(0f, 1f)
-                                val gMask = gDom * satRamp
-                                foliageCalm = 1f - gMask * 0.11f
-                                if (rI > bI) {
-                                    val yShift = gMask * ((rI - bI).toFloat() / gI.coerceAtLeast(20)).coerceIn(0f, 1f)
-                                    rL = (rL - yShift * 0.012f * gL).coerceAtLeast(0f)
-                                    bL += yShift * 0.008f * gL
-                                }
-                            }
-
                             val yL = 0.2126f * rL + 0.7152f * gL + 0.0722f * bL
-                            val satGain = (satCeil * foliageCalm).coerceIn(0.78f, 1f)
-                            rL = (yL + (rL - yL) * satGain).coerceAtLeast(0f)
-                            gL = (yL + (gL - yL) * satGain).coerceAtLeast(0f)
-                            bL = (yL + (bL - yL) * satGain).coerceAtLeast(0f)
-
-                            // Gentle Khronos PBR Neutral highlight rolloff above 0.85 linear (~237/255 sRGB).
-                            val peak = maxOf(rL, gL, bL)
-                            if (peak > 0.85f) {
-                                val d = 0.15f
-                                val newPeak = 1f - (d * d) / (peak + d - 0.85f)
-                                val scale = newPeak / peak
-                                val gPath = 1f / (0.24f * (peak - 0.85f) + 1f)
-                                rL = newPeak + (rL * scale - newPeak) * gPath
-                                gL = newPeak + (gL * scale - newPeak) * gPath
-                                bL = newPeak + (bL * scale - newPeak) * gPath
-                            }
-
+                            val excess = (sat - 0.70f).coerceAtLeast(0f)
+                            val satGain = (1f / (1f + excess * 0.42f)).coerceIn(0.84f, 1f)
+                            rL = (yL + (rL - yL) * satGain).coerceIn(0f, 1f)
+                            gL = (yL + (gL - yL) * satGain).coerceIn(0f, 1f)
+                            bL = (yL + (bL - yL) * satGain).coerceIn(0f, 1f)
                             data[p] = toSrgb[(bL * 4096f).roundToInt().coerceIn(0, 4096)]
                             data[p + 1] = toSrgb[(gL * 4096f).roundToInt().coerceIn(0, 4096)]
                             data[p + 2] = toSrgb[(rL * 4096f).roundToInt().coerceIn(0, 4096)]

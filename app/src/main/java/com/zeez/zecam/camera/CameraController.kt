@@ -855,7 +855,10 @@ class CameraController(context: Context) {
         val edgeModes = capabilities.edgeModes
         if (s.edgeMode in edgeModes) {
             val fast = CaptureRequest.EDGE_MODE_FAST
-            val useFast = previewOnly && s.edgeMode == CaptureRequest.EDGE_MODE_HIGH_QUALITY && fast in edgeModes
+            // In Video mode, avoid MediaTek's harsh HQ sharpening halos (which bake overly high
+            // micro-contrast onto concrete & human skin); FAST stays clean while GPU RCAS handles crop.
+            val useFast = (previewOnly || (mode == Mode.VIDEO && aiEnhanceEnabled)) &&
+                s.edgeMode == CaptureRequest.EDGE_MODE_HIGH_QUALITY && fast in edgeModes
             builder.set(CaptureRequest.EDGE_MODE, if (useFast) fast else s.edgeMode)
         }
     }

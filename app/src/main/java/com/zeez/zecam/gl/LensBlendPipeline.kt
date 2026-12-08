@@ -583,8 +583,8 @@ class LensBlendPipeline(
         onHdrEvRequest?.invoke(ettrEvPull)
         smoothEvPull += (-ettrEvPull - smoothEvPull) * 0.12f
 
-        val targetLift = (0.14f + brightFactor * 0.10f + darkFactor * 0.06f).coerceIn(0.10f, 0.28f)
-        val targetCompress = (0.18f + brightFactor * 0.24f).coerceIn(0.14f, 0.44f)
+        val targetLift = (0.18f + brightFactor * 0.12f + darkFactor * 0.10f).coerceIn(0.14f, 0.34f)
+        val targetCompress = (0.16f + brightFactor * 0.22f).coerceIn(0.14f, 0.40f)
         smoothShadowLift += (targetLift - smoothShadowLift) * 0.10f
         smoothHiCompress += (targetCompress - smoothHiCompress) * 0.10f
         t?.let {
@@ -974,24 +974,14 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w) {
     float grainGate = 1.0 - smoothstep(nf * 0.85, nf * 2.4, localRange);
     float lumaNr = grainGate * clamp(0.12 + darkMask * 0.28 + isoNorm * 0.32, 0.0, 0.58);
     float cleanY = mix(yC, yAvg, lumaNr);
-    float detailAmt = 0.24 * (1.0 - isoNorm * 0.32);
-    float edgeMask = smoothstep(nf * 1.15, nf * 3.8, localRange);
-    float lumaMask = smoothstep(0.04, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
-    float haloDamp = 1.0 / (1.0 + localRange * 4.2);
-    float deltaY = clamp((cleanY - yAvg) * detailAmt * edgeMask * lumaMask * haloDamp * 2.2, -0.055, 0.055);
+    float detailAmt = 0.06 * (1.0 - isoNorm * 0.35);
+    float edgeMask = smoothstep(nf * 1.25, nf * 4.0, localRange);
+    float lumaMask = smoothstep(0.05, 0.24, cleanY) * (1.0 - smoothstep(0.86, 0.99, cleanY));
+    float haloDamp = 1.0 / (1.0 + localRange * 4.8);
+    float deltaY = clamp((cleanY - yAvg) * detailAmt * edgeMask * lumaMask * haloDamp * 2.0, -0.028, 0.028);
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
-    float yScale = clamp(outY / max(cleanY, 0.015), 0.86, 1.14);
-    return clamp(vec3(outY) + cleanChroma * mix(1.0, yScale, 0.65), 0.0, 1.0);
-}
-
-vec3 pbrNeutralShoulder(vec3 lin, float startComp, float desat) {
-    float peak = max(lin.r, max(lin.g, lin.b));
-    if (peak <= startComp) return lin;
-    float d = 1.0 - startComp;
-    float newPeak = 1.0 - (d * d) / (peak + d - startComp);
-    float g = 1.0 / (desat * (peak - startComp) + 1.0);
-    vec3 scaled = lin * (newPeak / peak);
-    return mix(vec3(newPeak), scaled, g);
+    float yScale = clamp(outY / max(cleanY, 0.015), 0.88, 1.12);
+    return clamp(vec3(outY) + cleanChroma * mix(1.0, yScale, 0.70), 0.0, 1.0);
 }
 
 vec3 safeToLin(vec3 c) {
@@ -1002,52 +992,61 @@ vec3 safeToSrgb(vec3 lin) {
     return step(vec3(0.0001), lin) * pow(clamp(lin, 0.0001, 1.0), vec3(0.45454545));
 }
 
-vec3 appleNaturalGrade(vec3 srgb, float compressionAmt) {
-    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
-    float ySrgb = dot(srgb, LW);
-    float mx = max(srgb.r, max(srgb.g, srgb.b));
-    float mn = min(srgb.r, min(srgb.g, srgb.b));
-    float sat = (mx - mn) / max(mx, 0.001);
-    float excess = max(0.0, sat - 0.44);
-    float satCeiling = 1.0 / (1.0 + excess * 0.42);
-    float greenDom = clamp((srgb.g - max(srgb.r, srgb.b)) / max(srgb.g, 0.08), 0.0, 1.0)
-        * smoothstep(0.35, 0.72, sat);
-    float yellowShift = greenDom * clamp((srgb.r - srgb.b) / max(srgb.g, 0.08), 0.0, 1.0);
-    float foliageCalm = 1.0 - greenDom * 0.14;
-    float hdrCompSat = 1.0 / (1.0 + compressionAmt * 0.34);
-    float shdCalm = mix(0.92, 1.0, smoothstep(0.04, 0.22, ySrgb));
-    float hiCalm = mix(1.0, 0.90, smoothstep(0.84, 0.99, ySrgb));
-    float satGain = clamp(satCeiling * foliageCalm * hdrCompSat * shdCalm * hiCalm, 0.74, 1.0);
-    vec3 lin = safeToLin(srgb);
-    if (yellowShift > 0.001) {
-        lin.r = max(0.0, lin.r - yellowShift * 0.014 * lin.g);
-        lin.b += yellowShift * 0.010 * lin.g;
-    }
-    float yLin = dot(lin, LW);
-    vec3 balanced = max(vec3(0.0), mix(vec3(yLin), lin, satGain));
-    vec3 rolled = pbrNeutralShoulder(balanced, 0.82, 0.25);
-    return safeToSrgb(rolled);
+vec3 gamutPreserveHue(vec3 linRgb, float targetY) {
+    float mx = max(linRgb.r, max(linRgb.g, linRgb.b));
+    if (mx <= 1.0) return max(linRgb, vec3(0.0));
+    float y = clamp(targetY, 0.0, 0.999);
+    float t = (1.0 - y) / max(mx - y, 0.0001);
+    return clamp(mix(vec3(y), linRgb, t), 0.0, 1.0);
 }
 
-vec3 localSmartHdr(vec3 c, float envLuma) {
+float softContrastCurve(float ySrgb, float relax, float shadowOpen) {
+    float y = clamp(ySrgb, 0.0, 1.0);
+    float invS = sin(6.2831853 * y) * 0.15915494;
+    float oneMinus = 1.0 - y;
+    float toe = shadowOpen * y * oneMinus * oneMinus * oneMinus * 3.0;
+    return clamp(y + relax * invS + toe, 0.0, 1.0);
+}
+
+vec3 applyAppleTone(vec3 c, float envLuma, bool hdrOn) {
     const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
     vec3 lin = safeToLin(c);
-    float pixY = dot(lin, LW);
-    float pixSrgb = (pixY > 0.0001) ? pow(pixY, 0.45454545) : 0.0;
-    float guide = mix(envLuma, pixSrgb, 0.16);
-    float shadowStops = uEvPull * 1.04 + uShadowLift;
-    float midStops = uEvPull * 0.88 + uShadowLift * 0.08;
-    float hiStops = uEvPull * 0.30 - uHiCompress * 0.08;
-    float wMid = smoothstep(0.08, 0.44, guide);
-    float wHi = smoothstep(0.50, 0.86, guide);
-    float stops = mix(mix(shadowStops, midStops, wMid), hiStops, wHi);
-    float blackProtect = smoothstep(0.012, 0.065, pixSrgb);
-    vec3 hdrLin = lin * exp2(stops * blackProtect);
-    float shoulderStart = mix(0.78, 0.68, clamp(uHiCompress, 0.0, 1.0));
-    vec3 rolled = pbrNeutralShoulder(hdrLin, shoulderStart, 0.32);
-    vec3 srgbHdr = safeToSrgb(rolled);
-    float compAmt = clamp(uEvPull * 0.38 + uShadowLift * 0.55, 0.0, 0.55);
-    return appleNaturalGrade(srgbHdr, compAmt);
+    float yLin = max(dot(lin, LW), 0.0001);
+    float ySrgb = pow(yLin, 0.45454545);
+    float yOutLin;
+    if (hdrOn) {
+        float guide = mix(envLuma, ySrgb, 0.12);
+        float shdStops = uEvPull * 1.18 + uShadowLift + 0.18;
+        float midStops = uEvPull * 0.96 + uShadowLift * 0.15;
+        float hiStops = uEvPull * 0.35 - uHiCompress * 0.06;
+        float wMid = smoothstep(0.08, 0.45, guide);
+        float wHi = smoothstep(0.52, 0.88, guide);
+        float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
+        float blackProtect = smoothstep(0.006, 0.032, ySrgb);
+        float yHdr = yLin * exp2(stops * blackProtect);
+        float shStart = mix(0.80, 0.72, clamp(uHiCompress, 0.0, 1.0));
+        if (yHdr > shStart) {
+            float d = 1.0 - shStart;
+            yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
+        }
+        float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
+        float ySoft = softContrastCurve(yMidSrgb, 0.18, 0.12);
+        yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
+    } else {
+        float ySoft = softContrastCurve(ySrgb, 0.20, 0.10);
+        yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
+    }
+    vec3 scaled = lin * (yOutLin / yLin);
+    vec3 inGamut = gamutPreserveHue(scaled, yOutLin);
+    vec3 tmpSrgb = safeToSrgb(inGamut);
+    float mx = max(tmpSrgb.r, max(tmpSrgb.g, tmpSrgb.b));
+    float mn = min(tmpSrgb.r, min(tmpSrgb.g, tmpSrgb.b));
+    float sat = (mx - mn) / max(mx, 0.001);
+    float neonTame = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.40);
+    float baseCalm = hdrOn ? 0.94 : 0.96;
+    float satGain = clamp(baseCalm * neonTame, 0.84, 1.0);
+    vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
+    return safeToSrgb(finalLin);
 }
 
 void main() {
@@ -1085,9 +1084,9 @@ void main() {
     }
     if (uHdrOn != 0) {
         float env = texture(uIllum, illumUv).r;
-        rgb = localSmartHdr(rgb, env);
+        rgb = applyAppleTone(rgb, env, true);
     } else if (uAiOn != 0) {
-        rgb = appleNaturalGrade(rgb, 0.0);
+        rgb = applyAppleTone(rgb, 0.5, false);
     }
     color = vec4(rgb, 1.0);
 }"""

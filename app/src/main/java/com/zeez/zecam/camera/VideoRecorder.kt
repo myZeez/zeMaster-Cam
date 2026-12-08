@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaCodec
+import android.media.MediaCodecInfo
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
@@ -27,6 +28,7 @@ class VideoRecorder(
     private val context: Context,
     val size: Size,
     val fps: Int = 30,
+    val hdr10Hlg: Boolean = false,
 ) {
 
     val surface: Surface = MediaCodec.createPersistentInputSurface()
@@ -115,11 +117,20 @@ class VideoRecorder(
         r.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
         r.setVideoEncoder(MediaRecorder.VideoEncoder.HEVC)
+        if (hdr10Hlg && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            r.setVideoEncodingProfileLevel(
+                MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
+                MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51,
+            )
+        }
         r.setVideoSize(size.width, size.height)
         r.setVideoFrameRate(fps)
-        // Efficient HEVC bitrate: ~14 Mbps for 1080p30, ~20 Mbps for 1080p60 (crisp detail, compact files).
+        // Efficient HEVC bitrate: ~14 Mbps (1080p30), ~20 Mbps (1080p60), ~36 Mbps (2K60),
+        // +15% headroom for 10-bit HLG10 (~41 Mbps at 2K60 Main10) for smooth 10-bit gradients.
         val effectiveFps = if (fps >= 60) 44L else fps.toLong()
-        r.setVideoEncodingBitRate((size.width.toLong() * size.height * effectiveFps * 2 / 9).toInt())
+        val baseBitrate = size.width.toLong() * size.height * effectiveFps * 2 / 9
+        val bitrate = if (hdr10Hlg) (baseBitrate * 115 / 100) else baseBitrate
+        r.setVideoEncodingBitRate(bitrate.toInt())
         if (withAudio) {
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
             r.setAudioEncodingBitRate(192_000)

@@ -359,9 +359,16 @@ class MainActivity : AppCompatActivity() {
                 videoHdrEnabled = !videoHdrEnabled
                 camera.videoHdrEnabled = videoHdrEnabled
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, videoHdrEnabled) }
+                val hlg10SwitchNeeded = !currentLens.front && !horizonLockEnabled &&
+                    (camera.hlg10Active || (cameraStarted && camera.info.hlg10Supported &&
+                        ((profile.video60HdrMode && preferredDualPair == VIDEO_MODE_MAIN_60) || profile.lightweightGpuOnly)))
                 val gpu = framePipeline as? DualZoomPipeline
                 val blend = pipeline
-                if (gpu != null) {
+                if (hlg10SwitchNeeded) {
+                    // Switching between 8-bit GPU SDR and native 10-bit HLG10 requires rebuilding the session.
+                    updateModeUi()
+                    restartCamera(200L)
+                } else if (gpu != null) {
                     gpu.setHdrNrEnabled(videoHdrEnabled)
                     updateModeUi()
                 } else if (blend != null) {
@@ -901,7 +908,10 @@ class MainActivity : AppCompatActivity() {
             camera.hwVideoHdrRefused = true
             Log.w(TAG, "Hardware VHDR/AINR refused by HAL ($reason), falling back to GPU HDR+TNR")
         }
-        if (mode == Mode.VIDEO && camera.hfps60Requested) {
+        if (mode == Mode.VIDEO && camera.hlg10Active) {
+            camera.hlg10Refused = true
+            Log.w(TAG, "10-bit HLG10 video lost ($reason), falling back to 8-bit GPU HDR")
+        } else if (mode == Mode.VIDEO && camera.hfps60Requested) {
             camera.hfpsRefused = true
             Log.w(TAG, "MediaTek HFPS 60fps refused by HAL ($reason), falling back to 30fps")
         }
@@ -995,9 +1005,12 @@ class MainActivity : AppCompatActivity() {
         binding.fpsToggle.visibility =
             if (video && !currentLens.front && (profile.dualZoomVideo || profile.video60HdrMode)) View.VISIBLE else View.GONE
         val is2k60 = profile.highFpsVideoMaxWidth >= 2560 && !camera.hfpsRefused
+        val isHlg10 = cameraStarted && !horizonLockEnabled && (camera.hlg10Active ||
+            (videoHdrEnabled && camera.info.hlg10Supported && preferredDualPair == VIDEO_MODE_MAIN_60))
         binding.fpsToggle.setText(
             when (preferredDualPair) {
                 VIDEO_MODE_MAIN_60 -> when {
+                    is2k60 && isHlg10 -> R.string.video_2k_60_hlg10
                     is2k60 && videoHdrEnabled -> R.string.video_2k_60_hdr
                     is2k60 -> R.string.video_2k_60_sdr
                     videoHdrEnabled -> R.string.video_60_hdr
@@ -1027,6 +1040,7 @@ class MainActivity : AppCompatActivity() {
         cameraStarted = true
 
         cameraJob = lifecycleScope.launch {
+            var triedHlg10 = false
             try {
                 val want60 = profile.video60HdrMode && mode == Mode.VIDEO && !currentLens.front &&
                     preferredDualPair == VIDEO_MODE_MAIN_60
@@ -1068,14 +1082,19 @@ class MainActivity : AppCompatActivity() {
                 camera.applySettings(controlsPanel.settings)
 
                 // Back-camera video modes:
-                //  - Flagship profile (Xiaomi 15T Pro): dual physical streams @ 1080p30 + HDR 60p + 1x HLOCK
-                //  - Lightweight profile (Redmi Note 14 Pro 5G): direct Camera2 in standard SDR video,
-                //    or lightweight 5-tap single-stream GPU pipeline when HDR, HLOCK, or UW Gyro EIS is on.
+                //  - Native 10-bit HLG10 (BT.2020 HLG + HEVC Main10 + HW EIS): used automatically in
+                //    2K HDR60 (and on lightweight devices when sensor+codec support HLG10) for true
+                //    10-bit Apple-like dynamic range with zero GPU copy overhead.
+                //  - Flagship Dual-Lens 30p (Xiaomi 15T Pro): dual physical streams 0.6x-10x + 400Hz Gyro EIS.
+                //  - Lightweight fallback (Redmi Note 14 Pro 5G): direct Camera2 SDR or 5-tap GPU HDR/HLOCK.
+                val wantHlg10 = mode == Mode.VIDEO && videoHdrEnabled && !currentLens.front &&
+                    !wantHlock && !wantSwGyroForNoHwEis && info.hlg10Supported &&
+                    (want60 || profile.lightweightGpuOnly)
                 val stops = if (info.zoomRange != null) lensStops() else emptyList()
-                val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && mode == Mode.VIDEO &&
+                val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && !wantSingleMain && !info.vendorVideo &&
                     info.videoFps == CameraController.DEFAULT_VIDEO_FPS && stops.size >= 2
-                val singleMainPipeline = profile.gpuVideoPipeline && wantSingleMain && mode == Mode.VIDEO &&
+                val singleMainPipeline = profile.gpuVideoPipeline && wantSingleMain && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && info.zoomRange != null
                 val initZoomForPair = if (wantHlock) 1f else (camera.zoom ?: 1f)
                 val selectedPair = if (stops.size >= 3 && initZoomForPair >= DUAL_IN_SWITCH_FACTOR) {
@@ -1086,7 +1105,7 @@ class MainActivity : AppCompatActivity() {
                 val rawZoomRange = info.zoomRange?.let { range ->
                     when {
                         dual -> range
-                        singleMainPipeline && want60 -> {
+                        (singleMainPipeline || wantHlg10) && want60 -> {
                             android.util.Range(1f, minOf(range.upper, SINGLE_60_MAX_ZOOM))
                         }
                         else -> range
@@ -1113,8 +1132,9 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     android.util.Size(previewSize.height, previewSize.width)
                 }
-                // Use GPU pipeline for dual-lens or on-demand single-stream HDR/HLOCK/Gyro-EIS; otherwise direct Camera2.
-                val usePipeline = mode == Mode.VIDEO && !currentLens.front && !info.vendorVideo &&
+                // Use GPU pipeline for dual-lens or on-demand single-stream HDR/HLOCK/Gyro-EIS;
+                // native 10-bit HLG10 runs direct Camera2 -> HEVC Main10 for true 10-bit fidelity.
+                val usePipeline = mode == Mode.VIDEO && !wantHlg10 && !currentLens.front && !info.vendorVideo &&
                     info.zoomRange != null && (dual || singleMainPipeline || (!profile.lightweightGpuOnly && profile.gpuVideoPipeline))
                 val usePhotoFilterGl = mode == Mode.PHOTO
                 // Sensor sizes are landscape; the UI is locked to portrait. The camera rotates its
@@ -1141,11 +1161,13 @@ class MainActivity : AppCompatActivity() {
                 if (mode == Mode.VIDEO) {
                     val portraitAspect = uprightPreview.width.toFloat() / uprightPreview.height.coerceAtLeast(1).toFloat()
                     gyroStabilizer.setOpticalIntrinsics(camera.opticalFocalV1x, portraitAspect)
-                    val recorder = videoRecorder?.takeIf { it.size == info.videoSize && it.fps == info.videoFps }
-                        ?: VideoRecorder(applicationContext, info.videoSize, info.videoFps).also {
-                            videoRecorder?.release()
-                            videoRecorder = it
-                        }
+                    triedHlg10 = wantHlg10
+                    val recorder = videoRecorder?.takeIf {
+                        it.size == info.videoSize && it.fps == info.videoFps && it.hdr10Hlg == wantHlg10
+                    } ?: VideoRecorder(applicationContext, info.videoSize, info.videoFps, hdr10Hlg = wantHlg10).also {
+                        videoRecorder?.release()
+                        videoRecorder = it
+                    }
                     if (dual) {
                         dualStops = stops
                         telemetry.targetFps = info.videoFps
@@ -1228,7 +1250,14 @@ class MainActivity : AppCompatActivity() {
                         camera.startPipelineVideoSession(blend.inputSurface)
                     } else {
                         gyroStabilizer.setMode(GyroStabilizer.Mode.OFF)
-                        camera.startVideoSession(surface, recorder.surface)
+                        telemetry.targetFps = info.videoFps
+                        telemetry.eisTag = when {
+                            wantHlg10 && info.stabilization.electronic -> "HW+HLG10"
+                            wantHlg10 -> "HLG10"
+                            info.stabilization.electronic -> "HW"
+                            else -> "OFF"
+                        }
+                        camera.startVideoSession(surface, recorder.surface, useHlg10 = wantHlg10)
                     }
                 } else {
                     val filterGl = PhotoFilterPipeline(previewSize)
@@ -1252,6 +1281,13 @@ class MainActivity : AppCompatActivity() {
                     currentLens = mainLens
                     currentZoom = null
                     getPreferences(MODE_PRIVATE).edit { putString(PREF_LENS, mainLens.key) }
+                    restartCamera(RECOVERY_DELAY_MS)
+                    return@launch
+                }
+                // If native 10-bit HLG10 session or HEVC Main10 codec is refused, fall back cleanly to 8-bit GPU HDR.
+                if (mode == Mode.VIDEO && (triedHlg10 || camera.hlg10Active)) {
+                    camera.hlg10Refused = true
+                    Log.w(TAG, "10-bit HLG10 session refused, retrying with 8-bit GPU HDR")
                     restartCamera(RECOVERY_DELAY_MS)
                     return@launch
                 }

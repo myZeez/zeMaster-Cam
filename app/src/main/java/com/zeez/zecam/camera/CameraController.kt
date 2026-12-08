@@ -14,6 +14,7 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -60,6 +61,10 @@ class CameraController(context: Context) {
         val stabilization: Stabilization,
         /** Video runs on the vendor video camera (60 fps on every back lens). */
         val vendorVideo: Boolean,
+        /** True when both sensor (Camera2 HLG10) and hardware encoder (HEVC Main10) support 10-bit HDR. */
+        val hlg10Supported: Boolean,
+        /** Live runtime capabilities probed from this sensor's CameraCharacteristics. */
+        val sensorCaps: HardwareCapabilities.CameraSensorCaps,
     )
 
     /** What [select] could switch on for the camera in use. */
@@ -87,6 +92,7 @@ class CameraController(context: Context) {
     )
 
     private val cameraManager = context.getSystemService(CameraManager::class.java)
+    val hardwareSystem: HardwareCapabilities.SystemInfo = HardwareCapabilities.system(context)
     private val cameraThread = HandlerThread("CameraBackground").apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
     private val cameraExecutor = Executor { cameraHandler.post(it) }
@@ -142,6 +148,13 @@ class CameraController(context: Context) {
 
     /** Set true if MediaTek HFPS 60fps vendor session key is refused so we fall back cleanly to 30fps. */
     var hfpsRefused = false
+
+    /** Set true if the HAL refuses 10-bit HLG10 session configuration so we fall back to 8-bit GPU HDR. */
+    var hlg10Refused = false
+
+    /** True while the active video session is streaming native 10-bit HLG10 (BT.2020 HLG) from the sensor. */
+    var hlg10Active = false
+        private set
 
     /** Whether the current video session requested MediaTek HFPS 60fps mode. */
     var hfps60Requested = false
@@ -422,15 +435,22 @@ class CameraController(context: Context) {
             else -> null
         }
 
+        val sensorCaps = HardwareCapabilities.probeCamera(openCameraId, chars)
+        val hlg10Ready = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            hardwareSystem.hevcMain10Supported &&
+            sensorCaps.supportsTenBitHlg &&
+            !hlg10Refused
+
         info = Info(
             selected, hardwareLevelName(chars), jpegSize, previewSize, rawSize, rawCapable, videoSize, videoPreviewSize,
             fps, zoomRange, Stabilization(oisSupported, eisMode != null || vendorEis.isNotEmpty()),
-            vendorSession,
+            vendorSession, hlg10Ready, sensorCaps,
         )
         Log.d(
             TAG,
             "Select ${selected.key}: camera $openCameraId${if (vendorSession) " (vendor video)" else ""}, " +
-                "video=${videoSize}@${fps}fps (hfps=$hfps60Requested, 3dnr=${mtk3dnrKey != null}, ois=$oisSupported, eis=$eisMode), vendor keys ${vendorKeys.map { it.name }}",
+                "video=${videoSize}@${fps}fps (hfps=$hfps60Requested, hlg10=$hlg10Ready, 3dnr=${mtk3dnrKey != null}, " +
+                "ois=$oisSupported, eis=$eisMode, max60EisW=${sensorCaps.max60FpsEisWidth}), vendor keys ${vendorKeys.map { it.name }}",
         )
         return info
     }
@@ -683,14 +703,23 @@ class CameraController(context: Context) {
     /**
      * Video session: preview + the encoder's persistent surface. Both stay configured; only
      * the repeating request's targets change when recording starts or stops.
+     * When [useHlg10] is true (API 33+), configures native 10-bit BT.2020 HLG (`DynamicRangeProfiles.HLG10`)
+     * straight from the sensor ISP to both preview and HEVC Main10 encoder.
      */
-    suspend fun startVideoSession(surface: Surface, encoderSurface: Surface) {
+    suspend fun startVideoSession(surface: Surface, encoderSurface: Surface, useHlg10: Boolean = false) {
         val camera = device ?: error("Kamera belum dibuka")
         previewSurface = surface
         recorderSurface = encoderSurface
         mode = Mode.VIDEO
+        dualSession = false
+        hlg10Active = useHlg10 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
-        session = createSession(camera, listOf(surface, encoderSurface))
+        val drProfile = if (hlg10Active && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            DynamicRangeProfiles.HLG10
+        } else {
+            1L
+        }
+        session = createSession(camera, listOf(surface, encoderSurface), dynamicRangeProfile = drProfile)
         submitPreviewRequest()
     }
 
@@ -1060,6 +1089,7 @@ class CameraController(context: Context) {
         targets: List<Surface>,
         monotonicTimestamp: Boolean = false,
         physicalIds: List<String?>? = null,
+        dynamicRangeProfile: Long = 1L,
     ): CameraCaptureSession = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { cont ->
             val callback = object : CameraCaptureSession.StateCallback() {
@@ -1082,6 +1112,11 @@ class CameraController(context: Context) {
                             (physicalIds?.getOrNull(i) ?: streamPhysicalId)?.let(::setPhysicalCameraId)
                             if (monotonicTimestamp && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                                 setTimestampBase(OutputConfiguration.TIMESTAMP_BASE_MONOTONIC)
+                            }
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                dynamicRangeProfile != DynamicRangeProfiles.STANDARD
+                            ) {
+                                setDynamicRangeProfile(dynamicRangeProfile)
                             }
                         }
                     },
@@ -1363,6 +1398,7 @@ class CameraController(context: Context) {
         recorderSurface = null
         extraTargets = emptyList()
         dualSession = false
+        hlg10Active = false
         softwareGyroEisActive = false
         recording = false
         hdrAutoEvSteps = 0

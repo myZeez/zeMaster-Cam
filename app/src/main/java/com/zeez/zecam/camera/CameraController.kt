@@ -799,15 +799,21 @@ class CameraController(context: Context) {
         startDualVideoSession(streams)
     }
 
-    suspend fun startPipelineVideoSession(input: Surface) {
+    suspend fun startPipelineVideoSession(input: Surface, useHlg10: Boolean = false) {
         val camera = device ?: error("Kamera belum dibuka")
         previewSurface = input
         extraTargets = emptyList()
         recorderSurface = null
         mode = Mode.VIDEO
         dualSession = false
+        val profile = if (useHlg10 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            DynamicRangeProfiles.HLG10
+        } else {
+            DynamicRangeProfiles.STANDARD
+        }
+        hlg10Active = profile == DynamicRangeProfiles.HLG10
 
-        session = createSession(camera, listOf(input), monotonicTimestamp = true)
+        session = createSession(camera, listOf(input), monotonicTimestamp = true, dynamicRangeProfile = profile)
         submitPreviewRequest()
     }
 

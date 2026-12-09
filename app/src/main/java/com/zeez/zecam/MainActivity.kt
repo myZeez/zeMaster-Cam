@@ -383,7 +383,13 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, videoHdrEnabled) }
                 val gpu = framePipeline as? DualZoomPipeline
                 val blend = pipeline
-                if (gpu != null) {
+                val needHlgSessionSwitch = camera.hlg10Active ||
+                    (videoHdrEnabled && camera.info?.sensorCaps?.supportsTenBitHlg == true && !camera.hlg10Refused &&
+                        preferredDualPair == VIDEO_MODE_MAIN_60 && !currentLens.front)
+                if (needHlgSessionSwitch) {
+                    updateModeUi()
+                    restartCamera()
+                } else if (gpu != null) {
                     gpu.setHdrNrEnabled(videoHdrEnabled)
                     updateModeUi()
                 } else if (blend != null) {
@@ -1189,7 +1195,9 @@ class MainActivity : AppCompatActivity() {
                         videoRecorder?.release()
                         videoRecorder = it
                     }
-                    if (dual) {
+                    val useHlg10Pipeline = mode == Mode.VIDEO && !currentLens.front &&
+                    videoHdrEnabled && info.sensorCaps.supportsTenBitHlg && singleMainPipeline && !camera.hlg10Refused
+                if (dual) {
                         dualStops = stops
                         telemetry.targetFps = info.videoFps
                         val zoomer = DualZoomPipeline(
@@ -1233,11 +1241,13 @@ class MainActivity : AppCompatActivity() {
                             stops = listOf(singleBaseStop),
                             targetFps = info.videoFps,
                             forceFastTnr = profile.lightweightGpuOnly,
+                            hlg10Input = useHlg10Pipeline,
                             singleHasOis = info.stabilization.optical,
                             telemetry = telemetry,
                             gyroStabilizer = gyroStabilizer,
                             onHdrEvRequest = camera::setHdrAutoEvStops,
                         )
+                        triedHlg10 = useHlg10Pipeline
                         framePipeline = zoomer
                         camera.updateSoftwareGyroEis(
                             active = wantSwGyroForNoHwEis && !hlockActive && gyroStabilizer.isAvailable,
@@ -1250,7 +1260,7 @@ class MainActivity : AppCompatActivity() {
                         zoomer.setAiEnhanceEnabled(aiEnhanceEnabled)
                         zoomer.setToneTuning(toneTuning)
                         camera.faceListener = zoomer::onFaceDetected
-                        camera.startPipelineVideoSession(zoomer.surface(0))
+                        camera.startPipelineVideoSession(zoomer.surface(0), useHlg10 = useHlg10Pipeline)
                     } else if (usePipeline) {
                         telemetry.targetFps = info.videoFps
                         val blend = LensBlendPipeline(

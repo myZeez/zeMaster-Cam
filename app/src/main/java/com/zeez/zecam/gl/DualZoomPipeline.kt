@@ -55,6 +55,7 @@ class DualZoomPipeline(
     private val stops: List<Float>,
     private val targetFps: Int = 30,
     private val forceFastTnr: Boolean = false,
+    private val hlg10Input: Boolean = false,
     private val singleHasOis: Boolean = true,
     private val telemetry: VideoTelemetry? = null,
     private val gyroStabilizer: GyroStabilizer? = null,
@@ -65,10 +66,9 @@ class DualZoomPipeline(
     private val encodeSlackNs = if (targetFps >= 60) 3_000_000L else 6_000_000L
     private val stallNs = if (targetFps >= 60) 24_000_000L else 45_000_000L
     private val fastTnrMode = targetFps >= 60 || forceFastTnr
-    // On 2-core mid-range GPUs (e.g. Mali-G615 MC2), rely on MediaTek hardware ISP 3DNR and
-    // shade straight from the camera OES texture in ONE pass (skips OesCopy + GPU TNR FBOs:
-    // ~4.5x faster, ~5x less memory bandwidth, stays cool & locked at 60.0 fps).
-    private val directOesMode = forceFastTnr && stops.size <= 1
+    // Shade straight from camera OES texture in ONE pass for 2-core GPUs OR 10-bit HLG10 sensor
+    // input (preserves full 10-bit P010 hardware dynamic range into the HLG->Rec.709 tone mapper).
+    private val directOesMode = (forceFastTnr || hlg10Input) && stops.size <= 1
     // Urgent display priority keeps the render loop on the big CPU cores (e.g. Dimensity 9400).
     private val thread = HandlerThread("DualZoomGL", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val handler = Handler(thread.looper)
@@ -177,6 +177,7 @@ class DualZoomPipeline(
     private var blitUTexelLoc = -1
     private var blitUToneALoc = -1
     private var blitUToneBLoc = -1
+    private var blitUHlgInputLoc = -1
     @Volatile
     private var toneTuning: ToneTuning = ToneTuning.DEFAULT
     private val eisMatStart = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
@@ -361,6 +362,7 @@ class DualZoomPipeline(
         blitUTexelLoc = GLES30.glGetUniformLocation(blitProgram, "uTexel")
         blitUToneALoc = GLES30.glGetUniformLocation(blitProgram, "uToneA")
         blitUToneBLoc = GLES30.glGetUniformLocation(blitProgram, "uToneB")
+        blitUHlgInputLoc = GLES30.glGetUniformLocation(blitProgram, "uHlgInput")
 
         if (isDual) compTarget.allocate(uprightOutputSize)
         if (!directOesMode) tnrTargets.forEach { it.allocate(uprightOutputSize) }
@@ -988,6 +990,9 @@ class DualZoomPipeline(
             GLES30.glUniform4f(blitUToneALoc, tt.hiAdj, tt.shdAdj, tt.conAdj, tt.satAdj)
             GLES30.glUniform4f(blitUToneBLoc, tt.nrScale, tt.detScale, 0f, 0f)
         }
+        if (blitUHlgInputLoc >= 0) {
+            GLES30.glUniform1i(blitUHlgInputLoc, if (hlg10Input) 1 else 0)
+        }
         GlQuad.draw(blitAPosLoc)
     }
 
@@ -1095,7 +1100,7 @@ class DualZoomPipeline(
                 // Reduces REAL photons hitting the sensor fast (~1.2 EV/s) when facing afternoon sun
                 // or bright sky so the sun shrinks to a crisp golden disc and clouds/blue sky retain
                 // real color & texture instead of clipping to a giant white ball with shader fade.
-                if (hdrNrEnabled) {
+                if (hdrNrEnabled && !hlg10Input) {
                     val iso = telemetry?.iso ?: 100
                     val isoFactor = ((1000f - iso) / 850f).coerceIn(0f, 1f)
                     val hiBias = toneTuning.hiAdj
@@ -1993,6 +1998,7 @@ uniform float uNoiseFloor;
 uniform highp vec2 uTexel;
 uniform vec4 uToneA;
 uniform vec4 uToneB;
+uniform int uHlgInput;
 out vec4 color;
 
 float skinToneWeight(vec3 rgb) {
@@ -2065,6 +2071,87 @@ vec3 safeToLin(vec3 c) {
 
 vec3 safeToSrgb(vec3 lin) {
     return step(vec3(0.0002), lin) * pow(clamp(lin, 0.0002, 1.0), vec3(0.45454545));
+}
+
+// Exact ARIB STD-B67 Inverse HLG OETF: decodes 10-bit HLG [0..1] to scene-referred linear [0..1]
+// where ~0.264 is diffuse SDR white and 0.264..1.0 holds +2.0 stops of real hardware HDR highlight.
+vec3 hlgToLinear(vec3 e) {
+    vec3 x = clamp(e, 0.0, 1.0);
+    vec3 lo = (x * x) / 3.0;
+    vec3 hi = (exp((x - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+    return mix(lo, hi, step(vec3(0.5), x));
+}
+
+// Exact ITU-R BT.2407 / Apple ColorSync linear BT.2020 -> Rec.709 (sRGB) gamut mapping.
+vec3 bt2020ToRec709(vec3 lin2020) {
+    const mat3 M = mat3(
+         1.6604910, -0.1245505, -0.0181508,
+        -0.5876411,  1.1328999, -0.1005789,
+        -0.0728499, -0.0083494,  1.1187297
+    );
+    float y2020 = dot(lin2020, vec3(0.2627, 0.6780, 0.0593));
+    vec3 r709 = M * lin2020;
+    float mn = min(r709.r, min(r709.g, r709.b));
+    if (mn < 0.0) {
+        // Hue-preserving gamut compression toward luminance Y for ultra-vivid BT.2020 primaries.
+        float t = y2020 / max(y2020 - mn, 0.0002);
+        r709 = mix(vec3(y2020), r709, clamp(t, 0.0, 1.0));
+    }
+    return max(r709, vec3(0.0));
+}
+
+// True 10-bit HLG10 (Hardware Staggered/DAG HDR) -> Apple Rec.709 8-bit SDR Tone Mapper:
+// Preserves real hardware highlight detail (crisp afternoon sun disc, textured clouds, deep blue sky)
+// while delivering 100% IG/WA-compatible 8-bit Rec.709 output with zero post-recording export wait.
+vec3 applyHlgToSdrTone(vec3 cHlg, vec2 suv) {
+    const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
+    vec3 lin2020 = hlgToLinear(cHlg);
+    vec3 lin709 = bt2020ToRec709(lin2020);
+    // Scale scene-referred linear light so HLG diffuse white (~0.264) maps cleanly to ~0.90,
+    // leaving 0.90..3.40 of real 10-bit hardware highlight headroom above SDR white!
+    vec3 scene = lin709 * 3.40;
+    float yIn = max(dot(scene, LW), 0.0002);
+
+    // Optional backlit face recovery + user Shadow slider (uToneA.y).
+    float pMask = 0.0;
+    float faceBoost = 0.0;
+    if (uFaceWeight > 0.005) {
+        vec2 rel = (suv - uFaceRect.xy) / max(uFaceRect.zw * 1.35, vec2(0.09));
+        pMask = uFaceWeight * smoothstep(1.75, 0.25, length(rel));
+        faceBoost = pMask * (1.0 - smoothstep(0.06, 0.32, yIn)) * 0.28;
+    }
+    float shdMask = 1.0 - smoothstep(0.12, 0.65, yIn);
+    float yAdj = yIn * exp2((uToneA.y * 0.55 + faceBoost) * shdMask);
+
+    // Smooth scene-referred highlight compression (0.68..3.40 -> 0.68..1.00) with user HI slider.
+    float shStart = clamp(0.68 - uToneA.x * 0.16, 0.44, 0.86);
+    float yTone = yAdj;
+    if (yTone > shStart) {
+        float over = yTone - shStart;
+        float span = 1.0 - shStart;
+        yTone = shStart + span * (over / (over + span * (1.12 + uToneA.x * 0.30)));
+    }
+    float ySrgb = (yTone > 0.0002) ? pow(clamp(yTone, 0.0002, 1.0), 0.45454545) : 0.0;
+    float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.20, -0.22, 0.28), clamp(uToneA.y * 0.05, -0.04, 0.10));
+    float yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
+
+    vec3 scaled = scene * (yOutLin / yIn);
+    vec3 inGamut = gamutPreserveHue(scaled, yOutLin);
+
+    vec3 tmpSrgb = safeToSrgb(inGamut);
+    float mx = max(tmpSrgb.r, max(tmpSrgb.g, tmpSrgb.b));
+    float mn = min(tmpSrgb.r, min(tmpSrgb.g, tmpSrgb.b));
+    float sat = (mx - mn) / max(mx, 0.001);
+    float skinW = clamp(skinToneWeight(tmpSrgb) * (0.65 + 0.35 * pMask), 0.0, 1.0);
+    float neonTame = 1.0 / (1.0 + max(0.0, sat - 0.76) * 0.35);
+    float skinOrangeGuard = 1.0 / (1.0 + max(0.0, sat - 0.54) * 0.30 * skinW);
+    float baseCalm = mix(0.98, 0.99, skinW) * (1.0 + uToneA.w * 0.30);
+    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.40, 1.32);
+
+    vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
+    vec3 outSrgb = safeToSrgb(finalLin);
+    highp float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    return clamp(outSrgb + (ign - 0.5) / 255.0, 0.0, 1.0);
 }
 
 vec3 gamutPreserveHue(vec3 linRgb, float targetY) {
@@ -2184,7 +2271,9 @@ void main() {
         highp vec2 uvW = (uTexMatrix * vec4(clamp(suv - vec2(uTexel.x, 0.0), 0.0, 1.0), 0.0, 1.0)).xy;
         c = balancedVideoEnhance(c, texture(uTex, uvN).rgb, texture(uTex, uvS).rgb, texture(uTex, uvE).rgb, texture(uTex, uvW).rgb, uAiOn != 0);
     }
-    if (uHdrOn != 0) {
+    if (uHlgInput != 0) {
+        c = applyHlgToSdrTone(c, suv);
+    } else if (uHdrOn != 0) {
         float env = texture(uIllum, suv).r;
         c = applyAppleTone(c, env, suv, true);
     } else if (uAiOn != 0 || abs(uToneA.x) + abs(uToneA.y) + abs(uToneA.z) + abs(uToneA.w) > 0.005) {

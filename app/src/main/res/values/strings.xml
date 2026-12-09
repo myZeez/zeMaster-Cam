@@ -82,4 +82,6 @@
     <string name="ai_off_toast">AI Enhancement nonaktif</string>
     <string name="ai_processing">AI Zoom NPU…</string>
     <string name="photo_saved_ai_zoom">AI Zoom %1$.1f× NPU tersimpan (%2$.1f dtk)</string>
+    <string name="tone_chip">TONE</string>
+    <string name="tone_reset">RESET</string>
 </resources>

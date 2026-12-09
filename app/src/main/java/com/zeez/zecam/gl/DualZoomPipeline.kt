@@ -175,6 +175,10 @@ class DualZoomPipeline(
     private var blitUDigitalCropLoc = -1
     private var blitUNoiseFloorLoc = -1
     private var blitUTexelLoc = -1
+    private var blitUToneALoc = -1
+    private var blitUToneBLoc = -1
+    @Volatile
+    private var toneTuning: ToneTuning = ToneTuning.DEFAULT
     private val eisMatStart = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
     private val eisMatEnd = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
     private val eisParams = floatArrayOf(1f, 1.1694f, 0.6578f) // [cropScale, focalU, focalV]
@@ -355,6 +359,8 @@ class DualZoomPipeline(
         blitUDigitalCropLoc = GLES30.glGetUniformLocation(blitProgram, "uDigitalCrop")
         blitUNoiseFloorLoc = GLES30.glGetUniformLocation(blitProgram, "uNoiseFloor")
         blitUTexelLoc = GLES30.glGetUniformLocation(blitProgram, "uTexel")
+        blitUToneALoc = GLES30.glGetUniformLocation(blitProgram, "uToneA")
+        blitUToneBLoc = GLES30.glGetUniformLocation(blitProgram, "uToneB")
 
         if (isDual) compTarget.allocate(uprightOutputSize)
         if (!directOesMode) tnrTargets.forEach { it.allocate(uprightOutputSize) }
@@ -977,7 +983,17 @@ class DualZoomPipeline(
                 1f / uprightOutputSize.height.coerceAtLeast(1),
             )
         }
+        val tt = toneTuning
+        if (blitUToneALoc >= 0) {
+            GLES30.glUniform4f(blitUToneALoc, tt.hiAdj, tt.shdAdj, tt.conAdj, tt.satAdj)
+            GLES30.glUniform4f(blitUToneBLoc, tt.nrScale, tt.detScale, 0f, 0f)
+        }
         GlQuad.draw(blitAPosLoc)
+    }
+
+    /** Updates live user HDR/Tone sliders (thread-safe, takes effect on next frame). */
+    fun setToneTuning(tuning: ToneTuning) {
+        toneTuning = tuning
     }
 
     private fun maybeUploadHud(nowNs: Long) {
@@ -1082,13 +1098,14 @@ class DualZoomPipeline(
                 if (hdrNrEnabled) {
                     val iso = telemetry?.iso ?: 100
                     val isoFactor = ((1000f - iso) / 850f).coerceIn(0f, 1f)
+                    val hiBias = toneTuning.hiAdj
                     val extremeSunBoost = if ((clipPct > 2.5f || p95Norm > 0.94f) && iso <= 220) {
                         ((clipPct - 1.5f) / 7.0f).coerceIn(0f, 1f) * 0.45f
                     } else {
                         0f
                     }
-                    val baseMaxPull = 0.35f + 0.85f * isoFactor + extremeSunBoost
-                    val maxPull = (if (targetFaceDetected) baseMaxPull * 0.85f else baseMaxPull).coerceAtMost(1.55f)
+                    val baseMaxPull = (0.35f + 0.85f * isoFactor + extremeSunBoost + hiBias * 0.35f).coerceIn(0.10f, 1.80f)
+                    val maxPull = (if (targetFaceDetected) baseMaxPull * 0.85f else baseMaxPull).coerceAtMost(1.80f)
                     val shadowHasRoom = p05Norm >= 0.045f || clipPct > 2.5f
                     var nextEv = ettrEvPull
                     when {
@@ -1109,8 +1126,8 @@ class DualZoomPipeline(
                 val faceBacklightBonus = if (targetFaceDetected && (clipPct > 2.0f || p95Norm > 0.86f)) 0.08f else 0f
                 val targetLift = ((0.24f - p05Norm) * 1.10f + (0.45f - meanNorm).coerceAtLeast(0f) * 0.34f + faceBacklightBonus)
                     .coerceIn(0.06f, 0.38f)
-                val targetCompress = ((p95Norm - 0.50f) * 1.15f + (clipPct / 100f) * 1.80f)
-                    .coerceIn(0.18f, 0.78f)
+                val targetCompress = ((p95Norm - 0.50f) * 1.15f + (clipPct / 100f) * 1.80f + toneTuning.hiAdj * 0.25f)
+                    .coerceIn(0.05f, 0.95f)
                 smoothShadowLift += (targetLift - smoothShadowLift) * TONE_SMOOTH_ALPHA
                 smoothHiCompress += (targetCompress - smoothHiCompress) * TONE_SMOOTH_ALPHA
 
@@ -1698,6 +1715,8 @@ uniform int uAiOn;
 uniform float uDigitalCrop;
 uniform float uNoiseFloor;
 uniform vec2 uTexel;
+uniform vec4 uToneA; // (hiAdj, shdAdj, conAdj, satAdj) in -1..+1
+uniform vec4 uToneB; // (nrScale, detScale, 0, 0) in 0..2
 out vec4 color;
 
 // Smooth continuous skin-tone probability (zero hard cutoffs) to protect human faces from
@@ -1744,25 +1763,25 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     vec3 avgChroma = (cChroma
         + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
         + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
-    float chromaNr = clamp(0.20 + darkMask * (0.36 + hdrLiftBoost * 0.34) + isoNorm * 0.28, 0.20, 0.84);
+    float chromaNr = clamp((0.20 + darkMask * (0.36 + hdrLiftBoost * 0.34) + isoNorm * 0.28) * uToneB.x, 0.0, 0.92);
     vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
 
     float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.4 + hdrLiftBoost * 1.1), localRange);
-    float lumaNr = grainGate * clamp(0.14 + darkMask * (0.30 + hdrLiftBoost * 0.32) + isoNorm * 0.30, 0.0, 0.72);
+    float lumaNr = grainGate * clamp((0.14 + darkMask * (0.30 + hdrLiftBoost * 0.32) + isoNorm * 0.30) * uToneB.x, 0.0, 0.85);
     float cleanY = mix(yC, yAvg, lumaNr);
 
     // 2. Balanced Contrast-Adaptive Detail (Noise-Gated RCAS) with skin-pore protection:
     //    Skipped when AI is OFF (HDR-only still gets full pre-lift shadow denoise above).
     float deltaY = 0.0;
-    if (runDetail) {
+    if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float cropT = clamp((uDigitalCrop - 1.12) / 2.4, 0.0, 1.0);
-        float detailAmt = mix(0.04, 0.42, cropT) * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65);
+        float detailAmt = mix(0.04, 0.42, cropT) * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
         float edgeMask = smoothstep(nf * 1.25, nf * 4.0, localRange);
         float lumaMask = smoothstep(0.07, 0.26, cleanY) * (1.0 - smoothstep(0.86, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.8);
         float highPass = cleanY - yAvg;
-        float maxBoost = mix(0.024, 0.072, cropT);
+        float maxBoost = mix(0.024, 0.072, cropT) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
         deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.0, -maxBoost, maxBoost);
     }
 
@@ -1828,11 +1847,11 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.22, 0.54, ySrgb);
             faceFill = pMask * darkFace * (0.16 + 0.36 * backlightCtx);
         }
-        float shdStops = uEvPull * 1.14 + uShadowLift + 0.06 + faceFill;
-        float midStops = uEvPull * 0.94 + uShadowLift * 0.08 + faceFill * 0.30;
+        float shdStops = uEvPull * 1.14 + uShadowLift + 0.06 + faceFill + uToneA.y * 0.55;
+        float midStops = uEvPull * 0.94 + uShadowLift * 0.08 + faceFill * 0.30 + uToneA.y * 0.14;
         // Keep full ETTR highlight protection (do not lift highlights back up with +uEvPull)
         // so bright clouds, blue sky, and afternoon sun retain real sensor texture.
-        float hiStops = -uHiCompress * 0.34;
+        float hiStops = -uHiCompress * 0.34 - uToneA.x * 0.32;
         float wMid = smoothstep(0.08, 0.44, guide);
         float wHi = smoothstep(0.50, 0.84, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
@@ -1841,24 +1860,26 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         // Active ONLY when both pixel & neighborhood are bright (zero dark halo on silhouettes).
         float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma);
         float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
-        stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0));
+        stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0)) * uToneB.y;
 
         // Lock deep blacks (black hair/cables) clean & non-milky while lifting true shadow detail.
-        float blackProtect = smoothstep(0.025, 0.105, ySrgb);
+        float bpLo = clamp(0.025 - uToneA.y * 0.012, 0.008, 0.055);
+        float bpHi = clamp(0.105 - uToneA.y * 0.035, 0.045, 0.17);
+        float blackProtect = smoothstep(bpLo, bpHi, ySrgb);
         float yHdr = yLin * exp2(stops * blackProtect);
 
         // High-knee highlight roll-off: preserves crisp white cloud peaks & sun core without fading.
-        float shStart = mix(0.84, 0.72, clamp(uHiCompress, 0.0, 1.0));
+        float shStart = clamp(mix(0.84, 0.72, clamp(uHiCompress, 0.0, 1.0)) - uToneA.x * 0.08, 0.58, 0.92);
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        float ySoft = softContrastCurve(yMidSrgb, 0.08, 0.03);
+        float ySoft = softContrastCurve(yMidSrgb, clamp(0.08 - uToneA.z * 0.22, -0.18, 0.34), clamp(0.03 + uToneA.y * 0.06, -0.04, 0.12));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
         // SDR: gentle latitude expansion + open shadows to counter MediaTek's harsh S-curve.
-        float ySoft = softContrastCurve(ySrgb, 0.20, 0.10);
+        float ySoft = softContrastCurve(ySrgb, clamp(0.20 - uToneA.z * 0.24, -0.16, 0.40), clamp(0.10 + uToneA.y * 0.08, -0.02, 0.20));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     }
 
@@ -1875,8 +1896,8 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
     float skinW = clamp(skinToneWeight(tmpSrgb) * (0.65 + 0.35 * pMask), 0.0, 1.0);
     float neonTame = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.40);
     float skinOrangeGuard = 1.0 / (1.0 + max(0.0, sat - 0.52) * 0.35 * skinW);
-    float baseCalm = hdrOn ? mix(0.94, 0.99, skinW) : mix(0.96, 0.99, skinW);
-    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.84, 1.0);
+    float baseCalm = (hdrOn ? mix(0.94, 0.99, skinW) : mix(0.96, 0.99, skinW)) * (1.0 + uToneA.w * 0.30);
+    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.40, 1.32);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
     vec3 outSrgb = safeToSrgb(finalLin);
@@ -1915,7 +1936,7 @@ void main() {
     if (uHdrOn != 0) {
         float env = texture(uIllum, suv).r;
         c = applyAppleTone(c, env, suv, true);
-    } else if (uAiOn != 0) {
+    } else if (uAiOn != 0 || abs(uToneA.x) + abs(uToneA.y) + abs(uToneA.z) + abs(uToneA.w) > 0.005) {
         c = applyAppleTone(c, 0.5, suv, false);
     }
     if (uShowHud != 0 && uv.x >= 0.02 && uv.x <= 0.98 && uv.y >= 0.92 && uv.y <= 0.968) {
@@ -1951,6 +1972,8 @@ uniform int uAiOn;
 uniform float uDigitalCrop;
 uniform float uNoiseFloor;
 uniform highp vec2 uTexel;
+uniform vec4 uToneA;
+uniform vec4 uToneB;
 out vec4 color;
 
 float skinToneWeight(vec3 rgb) {
@@ -1992,23 +2015,23 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     vec3 avgChroma = (cChroma
         + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
         + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
-    float chromaNr = clamp(0.20 + darkMask * (0.36 + hdrLiftBoost * 0.34) + isoNorm * 0.28, 0.20, 0.84);
+    float chromaNr = clamp((0.20 + darkMask * (0.36 + hdrLiftBoost * 0.34) + isoNorm * 0.28) * uToneB.x, 0.0, 0.92);
     vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
 
     float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.4 + hdrLiftBoost * 1.1), localRange);
-    float lumaNr = grainGate * clamp(0.14 + darkMask * (0.30 + hdrLiftBoost * 0.32) + isoNorm * 0.30, 0.0, 0.72);
+    float lumaNr = grainGate * clamp((0.14 + darkMask * (0.30 + hdrLiftBoost * 0.32) + isoNorm * 0.30) * uToneB.x, 0.0, 0.85);
     float cleanY = mix(yC, yAvg, lumaNr);
 
     float deltaY = 0.0;
-    if (runDetail) {
+    if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float cropT = clamp((uDigitalCrop - 1.12) / 2.4, 0.0, 1.0);
-        float detailAmt = mix(0.04, 0.42, cropT) * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65);
+        float detailAmt = mix(0.04, 0.42, cropT) * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
         float edgeMask = smoothstep(nf * 1.25, nf * 4.0, localRange);
         float lumaMask = smoothstep(0.07, 0.26, cleanY) * (1.0 - smoothstep(0.86, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.8);
         float highPass = cleanY - yAvg;
-        float maxBoost = mix(0.024, 0.072, cropT);
+        float maxBoost = mix(0.024, 0.072, cropT) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
         deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.0, -maxBoost, maxBoost);
     }
 
@@ -2059,30 +2082,32 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.22, 0.54, ySrgb);
             faceFill = pMask * darkFace * (0.16 + 0.36 * backlightCtx);
         }
-        float shdStops = uEvPull * 1.14 + uShadowLift + 0.06 + faceFill;
-        float midStops = uEvPull * 0.94 + uShadowLift * 0.08 + faceFill * 0.30;
-        float hiStops = -uHiCompress * 0.34;
+        float shdStops = uEvPull * 1.14 + uShadowLift + 0.06 + faceFill + uToneA.y * 0.55;
+        float midStops = uEvPull * 0.94 + uShadowLift * 0.08 + faceFill * 0.30 + uToneA.y * 0.14;
+        float hiStops = -uHiCompress * 0.34 - uToneA.x * 0.32;
         float wMid = smoothstep(0.08, 0.44, guide);
         float wHi = smoothstep(0.50, 0.84, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
 
         float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma);
         float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
-        stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0));
+        stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0)) * uToneB.y;
 
-        float blackProtect = smoothstep(0.025, 0.105, ySrgb);
+        float bpLo = clamp(0.025 - uToneA.y * 0.012, 0.008, 0.055);
+        float bpHi = clamp(0.105 - uToneA.y * 0.035, 0.045, 0.17);
+        float blackProtect = smoothstep(bpLo, bpHi, ySrgb);
         float yHdr = yLin * exp2(stops * blackProtect);
 
-        float shStart = mix(0.84, 0.72, clamp(uHiCompress, 0.0, 1.0));
+        float shStart = clamp(mix(0.84, 0.72, clamp(uHiCompress, 0.0, 1.0)) - uToneA.x * 0.08, 0.58, 0.92);
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0002) ? pow(clamp(yHdr, 0.0002, 1.0), 0.45454545) : 0.0;
-        float ySoft = softContrastCurve(yMidSrgb, 0.08, 0.03);
+        float ySoft = softContrastCurve(yMidSrgb, clamp(0.08 - uToneA.z * 0.22, -0.18, 0.34), clamp(0.03 + uToneA.y * 0.06, -0.04, 0.12));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
-        float ySoft = softContrastCurve(ySrgb, 0.20, 0.10);
+        float ySoft = softContrastCurve(ySrgb, clamp(0.20 - uToneA.z * 0.24, -0.16, 0.40), clamp(0.10 + uToneA.y * 0.08, -0.02, 0.20));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     }
 
@@ -2096,8 +2121,8 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
     float skinW = clamp(skinToneWeight(tmpSrgb) * (0.65 + 0.35 * pMask), 0.0, 1.0);
     float neonTame = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.40);
     float skinOrangeGuard = 1.0 / (1.0 + max(0.0, sat - 0.52) * 0.35 * skinW);
-    float baseCalm = hdrOn ? mix(0.94, 0.99, skinW) : mix(0.96, 0.99, skinW);
-    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.84, 1.0);
+    float baseCalm = (hdrOn ? mix(0.94, 0.99, skinW) : mix(0.96, 0.99, skinW)) * (1.0 + uToneA.w * 0.30);
+    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.40, 1.32);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
     vec3 outSrgb = safeToSrgb(finalLin);
@@ -2133,7 +2158,7 @@ void main() {
     if (uHdrOn != 0) {
         float env = texture(uIllum, suv).r;
         c = applyAppleTone(c, env, suv, true);
-    } else if (uAiOn != 0) {
+    } else if (uAiOn != 0 || abs(uToneA.x) + abs(uToneA.y) + abs(uToneA.z) + abs(uToneA.w) > 0.005) {
         c = applyAppleTone(c, 0.5, suv, false);
     }
     color = vec4(c, 1.0);

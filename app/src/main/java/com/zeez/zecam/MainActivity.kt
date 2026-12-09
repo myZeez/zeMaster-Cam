@@ -54,6 +54,7 @@ import com.zeez.zecam.gl.FramePipeline
 import com.zeez.zecam.gl.GyroStabilizer
 import com.zeez.zecam.gl.LensBlendPipeline
 import com.zeez.zecam.gl.PhotoFilterPipeline
+import com.zeez.zecam.gl.ToneTuning
 import com.zeez.zecam.databinding.ActivityMainBinding
 import com.zeez.zecam.hdr.ExifCopier
 import com.zeez.zecam.hdr.HdrMerger
@@ -61,6 +62,7 @@ import com.zeez.zecam.hdr.MultiFrameDenoise
 import com.zeez.zecam.ui.GridOverlayView
 import com.zeez.zecam.ui.ManualControlsPanel
 import com.zeez.zecam.ui.PhotoFilterPanel
+import com.zeez.zecam.ui.ToneTuningPanel
 import com.zeez.zecam.ui.ZoomControl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -80,7 +82,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var orientationListener: OrientationEventListener
     private lateinit var controlsPanel: ManualControlsPanel
     private lateinit var filterPanel: PhotoFilterPanel
+    private lateinit var tonePanel: ToneTuningPanel
     private lateinit var zoomControl: ZoomControl
+    private var toneTuning: ToneTuning = ToneTuning.DEFAULT
 
     private val profile = DeviceProfile.current
     private var mode = Mode.PHOTO
@@ -298,8 +302,20 @@ class MainActivity : AppCompatActivity() {
             photoFilterPipeline?.setFilter(filter, strength)
             updateModeUi()
         }
+        toneTuning = ToneTuning.loadFrom(prefs)
+        tonePanel = ToneTuningPanel(
+            binding = binding,
+            initial = toneTuning,
+        ) { updated ->
+            toneTuning = updated
+            updated.saveTo(prefs)
+            (framePipeline as? DualZoomPipeline)?.setToneTuning(updated)
+            pipeline?.setToneTuning(updated)
+            updateModeUi()
+        }
         controlsPanel.onSliderOpened = {
             filterPanel.dismiss()
+            tonePanel.dismiss()
             updateModeUi()
         }
         lifecycleScope.launch(Dispatchers.Default) {
@@ -321,6 +337,12 @@ class MainActivity : AppCompatActivity() {
             if (isBusy() || mode != Mode.PHOTO) return@setOnClickListener
             controlsPanel.dismissSlider()
             filterPanel.toggle()
+            updateModeUi()
+        }
+        binding.toneToggle.setOnClickListener {
+            if (mode != Mode.VIDEO) return@setOnClickListener
+            controlsPanel.dismissSlider()
+            tonePanel.toggle()
             updateModeUi()
         }
         binding.watermarkToggle.setOnClickListener {
@@ -979,7 +1001,7 @@ class MainActivity : AppCompatActivity() {
         binding.rawToggle.isSelected = rawEnabled
         // HDR/MFNR output a merged JPEG only, so RAW is greyed out while they're on.
         binding.rawToggle.alpha = if (processing != Processing.NONE) 0.35f else 1f
-        if (video) filterPanel.dismiss()
+        if (video) filterPanel.dismiss() else tonePanel.dismiss()
         val filterActive = photoFilter != PhotoFilter.NONE && photoFilterStrength > 0.01f
         binding.filterToggle.visibility = if (!video) View.VISIBLE else View.GONE
         binding.filterToggle.isSelected = filterActive || filterPanel.isOpen
@@ -991,6 +1013,8 @@ class MainActivity : AppCompatActivity() {
         binding.gridToggle.isSelected = gridMode != GridOverlayView.Mode.OFF
         binding.aiToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
         binding.aiToggle.isSelected = aiEnhanceEnabled
+        binding.toneToggle.visibility = if (video && !currentLens.front && profile.gpuVideoPipeline) View.VISIBLE else View.GONE
+        binding.toneToggle.isSelected = !toneTuning.isDefault || tonePanel.isOpen
         binding.hdrToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
         binding.hdrToggle.isSelected = if (video) videoHdrEnabled else processing != Processing.NONE
         binding.hdrToggle.setText(if (video) R.string.hdr else processing.label)
@@ -1182,6 +1206,7 @@ class MainActivity : AppCompatActivity() {
                         zoomer.setDisplayZoom(zoom)
                         zoomer.setHdrNrEnabled(videoHdrEnabled)
                         zoomer.setAiEnhanceEnabled(aiEnhanceEnabled)
+                        zoomer.setToneTuning(toneTuning)
                         camera.faceListener = zoomer::onFaceDetected
                         dualPair = selectedPair
                         zoomer.setPair(dualPair) {}
@@ -1215,6 +1240,7 @@ class MainActivity : AppCompatActivity() {
                         zoomer.setDisplayZoom(if (hlockActive) 1f else (camera.zoom ?: 1f))
                         zoomer.setHdrNrEnabled(videoHdrEnabled)
                         zoomer.setAiEnhanceEnabled(aiEnhanceEnabled)
+                        zoomer.setToneTuning(toneTuning)
                         camera.faceListener = zoomer::onFaceDetected
                         camera.startPipelineVideoSession(zoomer.surface(0))
                     } else if (usePipeline) {
@@ -1234,6 +1260,7 @@ class MainActivity : AppCompatActivity() {
                         blend.start(surface, bufferSize)
                         blend.setHdrNrEnabled(videoHdrEnabled)
                         blend.setAiEnhanceEnabled(aiEnhanceEnabled)
+                        blend.setToneTuning(toneTuning)
                         camera.zoom?.let(blend::setDisplayZoom)
                         camera.frameInfoListener = blend::onFrameInfo
                         camera.startPipelineVideoSession(blend.inputSurface)

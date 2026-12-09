@@ -93,6 +93,33 @@ class CameraController(context: Context) {
 
     private val cameraManager = context.getSystemService(CameraManager::class.java)
     val hardwareSystem: HardwareCapabilities.SystemInfo = HardwareCapabilities.system(context)
+
+    /** Live-probed max 60fps video width for the main back camera (0 if 60fps unsupported). */
+    val mainBack60FpsMaxWidth: Int by lazy {
+        val mainId = lenses.firstOrNull { !it.front }?.cameraId ?: "0"
+        runCatching {
+            val c = cameraManager.getCameraCharacteristics(mainId)
+            HardwareCapabilities.probeCamera(mainId, c).max60FpsWidth
+        }.getOrDefault(0)
+    }
+
+    /** Hardware-adaptive 60fps cap for UNIVERSAL devices (2K on flagship, 1080p on midrange, 720p fallback). */
+    val universalHighFpsMaxWidth: Int by lazy {
+        val sensorMax = mainBack60FpsMaxWidth
+        when {
+            sensorMax < 1280 -> 0
+            hardwareSystem.tier == HardwareCapabilities.SocTier.FLAGSHIP && sensorMax >= 2560 -> 2560
+            hardwareSystem.tier != HardwareCapabilities.SocTier.ENTRY && sensorMax >= 1920 -> 1920
+            else -> 1280
+        }
+    }
+
+    fun effectiveHighFpsMaxWidth(): Int =
+        if (DeviceProfile.current.id == DeviceProfile.Id.UNIVERSAL) {
+            universalHighFpsMaxWidth.coerceAtLeast(1280)
+        } else {
+            DeviceProfile.current.highFpsVideoMaxWidth
+        }
     private val cameraThread = HandlerThread("CameraBackground").apply { start() }
     private val cameraHandler = Handler(cameraThread.looper)
     private val cameraExecutor = Executor { cameraHandler.post(it) }
@@ -363,7 +390,7 @@ class CameraController(context: Context) {
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
         val stdFpsSupported = fpsRanges.any { it.upper == videoFps && it.lower == videoFps }
-        val profileMaxW = if (videoFps >= HIGH_VIDEO_FPS) DeviceProfile.current.highFpsVideoMaxWidth else VIDEO_MAX_WIDTH
+        val profileMaxW = if (videoFps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
         // MediaTek Camera2 only lists 1080p at 16.67ms in StreamConfigurationMap; 2K (2560x1440)
         // and 4K at 60fps with Hardware EIS are unlocked via hfpsMode=1 (availableHfpsEISMaxResolutions).
         val needHfpsForHighRes = video && !vendorSession && videoFps >= HIGH_VIDEO_FPS &&
@@ -394,7 +421,7 @@ class CameraController(context: Context) {
         // still lists 33.3ms minFrameDuration for >1080p, so query sizes at 30fps duration for HFPS.
         val videoSize = if (vendorSession) VENDOR_VIDEO_SIZE else {
             val sizeQueryNs = if (hfps60Requested) 1_000_000_000L / DEFAULT_VIDEO_FPS else videoFrameNs
-            val effectiveProfileMaxW = if (fps >= HIGH_VIDEO_FPS) DeviceProfile.current.highFpsVideoMaxWidth else VIDEO_MAX_WIDTH
+            val effectiveProfileMaxW = if (fps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
             val maxW = if (hfps60Requested) {
                 minOf(hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled), effectiveProfileMaxW)
             } else {

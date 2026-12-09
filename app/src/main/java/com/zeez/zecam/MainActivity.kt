@@ -529,6 +529,13 @@ class MainActivity : AppCompatActivity() {
     private fun isGranted(permission: String) =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
 
+    private fun supportsVideo60Hdr(): Boolean =
+        profile.video60HdrMode ||
+            (profile.id == DeviceProfile.Id.UNIVERSAL &&
+                profile.gpuVideoPipeline &&
+                camera.universalHighFpsMaxWidth >= 1280 &&
+                !camera.hfpsRefused)
+
     private fun isBusy() = videoRecorder?.isRecording == true || captureJob?.isActive == true
 
     /**
@@ -1019,9 +1026,10 @@ class MainActivity : AppCompatActivity() {
         binding.hdrToggle.isSelected = if (video) videoHdrEnabled else processing != Processing.NONE
         binding.hdrToggle.setText(if (video) R.string.hdr else processing.label)
 
+        val can60Hdr = supportsVideo60Hdr()
         binding.fpsToggle.visibility =
-            if (video && !currentLens.front && (profile.dualZoomVideo || profile.video60HdrMode)) View.VISIBLE else View.GONE
-        val is2k60 = profile.highFpsVideoMaxWidth >= 2560 && !camera.hfpsRefused
+            if (video && !currentLens.front && (profile.dualZoomVideo || can60Hdr)) View.VISIBLE else View.GONE
+        val is2k60 = camera.effectiveHighFpsMaxWidth() >= 2560 && !camera.hfpsRefused
         binding.fpsToggle.setText(
             when (preferredDualPair) {
                 VIDEO_MODE_MAIN_60 -> when {
@@ -1056,7 +1064,7 @@ class MainActivity : AppCompatActivity() {
         cameraJob = lifecycleScope.launch {
             var triedHlg10 = false
             try {
-                val want60 = profile.video60HdrMode && mode == Mode.VIDEO && !currentLens.front &&
+                val want60 = supportsVideo60Hdr() && mode == Mode.VIDEO && !currentLens.front &&
                     preferredDualPair == VIDEO_MODE_MAIN_60
                 val wantHlock = profile.horizonLockSupported && mode == Mode.VIDEO && !currentLens.front &&
                     horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
@@ -1356,7 +1364,7 @@ class MainActivity : AppCompatActivity() {
             telemetry.eisTag = if (cameraStarted && camera.info.stabilization.electronic) "HW" else "OFF"
             return
         }
-        val is60 = profile.video60HdrMode && preferredDualPair == VIDEO_MODE_MAIN_60
+        val is60 = supportsVideo60Hdr() && preferredDualPair == VIDEO_MODE_MAIN_60
         val hlock = profile.horizonLockSupported && horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
         val eisOn = camera.videoStabilizationEnabled
         val noHwEis = currentLens.cameraId in profile.noHwEisCameraIds

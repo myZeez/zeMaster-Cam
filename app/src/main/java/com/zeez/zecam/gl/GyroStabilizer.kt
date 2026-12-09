@@ -82,10 +82,15 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     private var biasY = 0f
     private var biasZ = 0f
 
-    // Fast 60 ms directional velocity tracker for instant whip-pan tracking (zero stop delay).
+    // Fast directional velocity tracker for smooth pan detection.
     private var fastWx = 0f
     private var fastWy = 0f
     private var fastWz = 0f
+
+    // 2nd-order fluid-head virtual camera angular velocity (rad/s) for C1-smooth pan starts & stops.
+    private var vSmX = 0f
+    private var vSmY = 0f
+    private var vSmZ = 0f
 
     // 3D unit quaternions: real camera orientation (qCam) and smooth virtual camera (qSmooth).
     private var camW = 1f; private var camX = 0f; private var camY = 0f; private var camZ = 0f
@@ -112,6 +117,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     private val qMid = FloatArray(5)
     private val qEnd = FloatArray(5)
     private val tmpMat = FloatArray(9)
+    private var smoothSafeScale = 1f
     private var lastDiagLogNs = 0L
 
     val isAvailable: Boolean
@@ -152,8 +158,10 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         synchronized(lock) {
             lastGyroTsNs = 0L
             fastWx = 0f; fastWy = 0f; fastWz = 0f
+            vSmX = 0f; vSmY = 0f; vSmZ = 0f
             camW = 1f; camX = 0f; camY = 0f; camZ = 0f
             smW = 1f; smX = 0f; smY = 0f; smZ = 0f
+            smoothSafeScale = 1f
             horizonRoll = 0f
             hasHorizon = false
             histHead = 0
@@ -165,8 +173,10 @@ class GyroStabilizer(context: Context) : SensorEventListener {
     fun resetEisState() {
         synchronized(lock) {
             fastWx = 0f; fastWy = 0f; fastWz = 0f
+            vSmX = 0f; vSmY = 0f; vSmZ = 0f
             camW = 1f; camX = 0f; camY = 0f; camZ = 0f
             smW = 1f; smX = 0f; smY = 0f; smZ = 0f
+            smoothSafeScale = 1f
             histHead = 0
             histCount = 0
         }
@@ -317,14 +327,24 @@ class GyroStabilizer(context: Context) : SensorEventListener {
                     val rollWhip = smoothstep(WHIP_LOW_RAD, WHIP_HIGH_RAD, abs(fastWz))
                     val fastFactor = maxOf(whipFactor, rollWhip)
 
-                    // Smooth elastic stiffness: glassy 1.0/s near center -> rises smoothly as r^3 + whip.
-                    val stiffness = BASE_STIFFNESS + EDGE_STIFFNESS * (normErr * normErr * normErr) + WHIP_STIFFNESS * fastFactor
-                    val alpha = 1f - exp(-stiffness * dt)
+                    // 2nd-order fluid-head virtual camera (C1-continuous velocity -> silky pan start/stop):
+                    // Soft progressive stiffness near center, smooth inertia smoothing of angular velocity,
+                    // tightening gracefully only near crop margin so pans never feel jerky or slam walls.
+                    val edgeRamp = normErr * normErr * (0.35f + 0.65f * normErr)
+                    val stiffness = BASE_STIFFNESS + EDGE_STIFFNESS * edgeRamp + WHIP_STIFFNESS * fastFactor
+                    val targetVx = rvx * stiffness
+                    val targetVy = rvy * stiffness
+                    val targetVz = rvz * stiffness
+                    val velTau = if (normErr > 0.85f) VEL_EDGE_TAU_SEC else VEL_FLUID_TAU_SEC
+                    val vAlpha = 1f - exp(-dt / velTau)
+                    vSmX += (targetVx - vSmX) * vAlpha
+                    vSmY += (targetVy - vSmY) * vAlpha
+                    vSmZ += (targetVz - vSmZ) * vAlpha
 
-                    // Advance virtual camera qSmooth <- qSmooth * exp(0.5 * alpha * rotVec(qErr))
-                    val sRx = rvx * alpha
-                    val sRy = rvy * alpha
-                    val sRz = rvz * alpha
+                    // Advance virtual camera qSmooth <- qSmooth * exp(0.5 * vSm * dt)
+                    val sRx = vSmX * dt
+                    val sRy = vSmY * dt
+                    val sRz = vSmZ * dt
                     val sTh = sqrt(sRx * sRx + sRy * sRy + sRz * sRz)
                     val sw: Float
                     val sx: Float
@@ -535,8 +555,18 @@ class GyroStabilizer(context: Context) : SensorEventListener {
             }
             Mode.EIS -> {
                 val scale = EIS_CROP_SCALE
-                val clampStart = buildSafeRotMat3(qStart[0], qStart[1], qStart[2], qStart[3], fu, fv, scale, outMatStart)
-                buildSafeRotMat3(qEnd[0], qEnd[1], qEnd[2], qEnd[3], fu, fv, scale, outMatEnd)
+                val reqStart = findSafeScale(qStart[0], qStart[1], qStart[2], qStart[3], fu, fv, scale)
+                val reqEnd = findSafeScale(qEnd[0], qEnd[1], qEnd[2], qEnd[3], fu, fv, scale)
+                val reqScale = minOf(reqStart, reqEnd)
+                // Fast attack when nearing border (zero black corners), silky release back to 1.0.
+                smoothSafeScale = if (reqScale < smoothSafeScale) {
+                    reqScale
+                } else {
+                    smoothSafeScale + (reqScale - smoothSafeScale) * 0.14f
+                }.coerceIn(0f, 1f)
+                val clampStart = smoothSafeScale
+                applyScaledQuat(qStart[0], qStart[1], qStart[2], qStart[3], smoothSafeScale, outMatStart)
+                applyScaledQuat(qEnd[0], qEnd[1], qEnd[2], qEnd[3], smoothSafeScale, outMatEnd)
                 outParams[0] = scale
                 outParams[1] = fu
                 outParams[2] = fv
@@ -625,7 +655,7 @@ class GyroStabilizer(context: Context) : SensorEventListener {
      * via 5-step bisection so the frame NEVER clips or shows black borders.
      * Returns the scale factor applied (`1.0` = unclipped full stabilization).
      */
-    private fun buildSafeRotMat3(
+    private fun findSafeScale(
         qw: Float,
         qx: Float,
         qy: Float,
@@ -633,25 +663,19 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         fu: Float,
         fv: Float,
         scale: Float,
-        outMat: FloatArray,
     ): Float {
-        quatToColMajorMat3(qw, qx, qy, qz, outMat)
-        if (cornersInside(outMat, fu, fv, scale)) return 1f
-
-        // Extract axis-angle and bisect scale factor s in [0, 1] (5 steps -> 3% precision, <5 us).
+        quatToColMajorMat3(qw, qx, qy, qz, tmpMat)
+        if (cornersInside(tmpMat, fu, fv, scale)) return 1f
         val sLen = sqrt(qx * qx + qy * qy + qz * qz)
-        if (sLen < 1e-7f) {
-            setIdentityMat3(outMat)
-            return 0f
-        }
+        if (sLen < 1e-7f) return 0f
         val fullAngle = 2f * atan2(sLen, qw.coerceAtLeast(0f))
         val ax = qx / sLen
         val ay = qy / sLen
         val az = qz / sLen
-
+        // 8-step bisection -> 0.4% precision (<8 us), eliminating micro-stepping on border contact.
         var lo = 0f
         var hi = 1f
-        for (iter in 0 until 5) {
+        for (iter in 0 until 8) {
             val mid = (lo + hi) * 0.5f
             val half = 0.5f * fullAngle * mid
             val sh = sin(half)
@@ -662,9 +686,43 @@ class GyroStabilizer(context: Context) : SensorEventListener {
                 hi = mid
             }
         }
-        val half = 0.5f * fullAngle * lo
-        val sh = sin(half)
-        quatToColMajorMat3(cos(half), ax * sh, ay * sh, az * sh, outMat)
+        return lo
+    }
+
+    private fun applyScaledQuat(
+        qw: Float,
+        qx: Float,
+        qy: Float,
+        qz: Float,
+        s: Float,
+        outMat: FloatArray,
+    ) {
+        if (s >= 0.999f) {
+            quatToColMajorMat3(qw, qx, qy, qz, outMat)
+            return
+        }
+        val sLen = sqrt(qx * qx + qy * qy + qz * qz)
+        if (sLen < 1e-7f || s <= 0.0001f) {
+            setIdentityMat3(outMat)
+            return
+        }
+        val half = 0.5f * (2f * atan2(sLen, qw.coerceAtLeast(0f))) * s
+        val sh = sin(half) / sLen
+        quatToColMajorMat3(cos(half), qx * sh, qy * sh, qz * sh, outMat)
+    }
+
+    private fun buildSafeRotMat3(
+        qw: Float,
+        qx: Float,
+        qy: Float,
+        qz: Float,
+        fu: Float,
+        fv: Float,
+        scale: Float,
+        outMat: FloatArray,
+    ): Float {
+        val lo = findSafeScale(qw, qx, qy, qz, fu, fv, scale)
+        applyScaledQuat(qw, qx, qy, qz, lo, outMat)
         return lo
     }
 
@@ -748,13 +806,15 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         const val BIAS_STILL_THRESHOLD_RAD = 0.045f
         const val BIAS_TAU_SEC = 4.0f
 
-        // Elastic SO(3) virtual camera fluid-head parameters (verified across 0.6x / 1x / 5x).
-        const val FAST_WHIP_TAU_SEC = 0.060f
-        const val WHIP_LOW_RAD = 0.85f   // ~49 deg/s
-        const val WHIP_HIGH_RAD = 2.00f  // ~115 deg/s
-        const val BASE_STIFFNESS = 1.0f  // glassy tripod lock near center (~1.0 s tau)
-        const val EDGE_STIFFNESS = 28.0f // smooth cubic elastic push before crop border
-        const val WHIP_STIFFNESS = 22.0f // real-time follow during fast pans (zero stop delay)
+        // 2nd-order fluid-head SO(3) gimbal parameters (silky pan start/stop across 0.6x / 1x / 5x).
+        const val FAST_WHIP_TAU_SEC = 0.110f
+        const val WHIP_LOW_RAD = 0.65f    // ~37 deg/s
+        const val WHIP_HIGH_RAD = 2.40f   // ~138 deg/s
+        const val BASE_STIFFNESS = 0.70f  // ultra-steady handheld lock near center
+        const val EDGE_STIFFNESS = 13.0f  // gentle progressive follow before crop border
+        const val WHIP_STIFFNESS = 9.5f   // smooth pan follow without sudden velocity kicks
+        const val VEL_FLUID_TAU_SEC = 0.065f // fluid-head angular velocity inertia
+        const val VEL_EDGE_TAU_SEC = 0.028f  // tighter velocity response near border
         const val MAX_ROLL_MARGIN_RAD = 0.061f // ~3.5 deg roll margin
 
         // Default Xiaomi 15T Pro 1x portrait 9:16 normalized focal lengths (overridden dynamically).

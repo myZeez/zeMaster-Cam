@@ -25,6 +25,7 @@ import java.util.concurrent.FutureTask
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.pow
 
@@ -238,6 +239,11 @@ class DualZoomPipeline(
     private class Alignment {
         var shiftX = 0f
         var shiftY = 0f
+        // Pending outlier candidate: large shift jumps (> OUTLIER_JUMP) must be confirmed twice
+        // consecutively before being accepted, preventing random phaseCorrelate glitches.
+        var pendingShiftX = 0f
+        var pendingShiftY = 0f
+        var pendingConfirmCount = 0
         // Optical scale factor: trueTeleZoom / nominalTeleZoom (e.g. 0.96 if 5x lens is really 4.8x).
         var scaleFix = 1f
         var scaleCalibrated = false
@@ -1251,14 +1257,17 @@ class DualZoomPipeline(
         val rTeleStop = stops[rPair + 1]
         val switchStart = switchStartFor(rPair)
         val alignFrom = rWideStop * (rTeleStop / rWideStop).pow(ALIGN_FROM_FRACTION)
-        val toward = if (a.aligned) smoothstep(((zoom - alignFrom) / (rTeleStop * switchStart - alignFrom)).coerceIn(0f, 1f)) else 0f
-        val baseMix = if (hasFreshFrame[rPair + 1]) {
-            smoothstep(((zoom - rTeleStop * switchStart) / (rTeleStop * (1f - switchStart))).coerceIn(0f, 1f))
+        val toward = if (a.aligned) smootherstep(((zoom - alignFrom) / (rTeleStop * switchStart - alignFrom)).coerceIn(0f, 1f)) else 0f
+        // Wait for alignment before fading in Tele unless already at >= 99% of teleStop (prevents
+        // unaligned Tele popping in at (0,0) and snapping sideways 200 ms later).
+        val teleReady = hasFreshFrame[rPair + 1] && (a.aligned || zoom >= rTeleStop * 0.99f)
+        val baseMix = if (teleReady) {
+            smootherstep(((zoom - rTeleStop * switchStart) / (rTeleStop * (1f - switchStart))).coerceIn(0f, 1f))
         } else {
             0f
         }
         val teleMix = if (rPair == lateTeleFadePair && baseMix > 0f) {
-            val fade = smoothstep(((nowNs - lateTeleFadeStartNs).toFloat() / LATE_TELE_FADE_NS).coerceIn(0f, 1f))
+            val fade = smootherstep(((nowNs - lateTeleFadeStartNs).toFloat() / LATE_TELE_FADE_NS).coerceIn(0f, 1f))
             if (fade >= 1f) lateTeleFadePair = -1
             baseMix * fade
         } else {
@@ -1497,29 +1506,49 @@ class DualZoomPipeline(
                         val a = alignments[alignPair]
                         val first = !a.aligned
                         val refreshing = a.needsRefresh
-                        // For UW (pair 0) where shift is visible at 0.6x, filter noisy updates;
-                        // for Main+Tele (pair 1) updates happen while on 1x (invisible), so keep them fresh.
-                        if (!first && !refreshing && alignPair < mainIndex && bestResp < MIN_RESPONSE_SETTLED) return@post
+                        // Reject low-confidence phaseCorrelate peaks once settled so noisy frames
+                        // never knock 0.6x or 5x off-center.
+                        if (!first && bestResp < MIN_RESPONSE_SETTLED) return@post
                         if (needScaleCal && bestResp >= MIN_RESPONSE_SCALE) {
                             a.scaleFix = bestScale
                             a.scaleCalibrated = true
                             Log.d(TAG, "Pair $alignPair calibrated optical scaleFix=$bestScale (resp=$bestResp)")
                         }
+                        // Outlier rejection: once aligned, ignore single-frame shift jumps > OUTLIER_JUMP
+                        // unless confirmed by 2 consecutive consistent measurements.
+                        val jump = hypot(dx - a.shiftX, dy - a.shiftY)
+                        if (!first && jump > OUTLIER_JUMP) {
+                            val agree = hypot(dx - a.pendingShiftX, dy - a.pendingShiftY) < OUTLIER_AGREE
+                            if (agree) {
+                                a.pendingConfirmCount++
+                            } else {
+                                a.pendingShiftX = dx
+                                a.pendingShiftY = dy
+                                a.pendingConfirmCount = 1
+                            }
+                            if (a.pendingConfirmCount < 2) return@post
+                        }
+                        a.pendingConfirmCount = 0
+
                         val k = when {
                             first -> 1f
-                            refreshing -> 0.75f
+                            refreshing -> 0.45f
                             alignPair < mainIndex -> SETTLED_UW_SMOOTHING
                             else -> SMOOTHING
                         }
-                        if (first || refreshing || alignPair >= mainIndex || abs(dx - a.shiftX) > ALIGN_DEADBAND) {
+                        if (first || refreshing || abs(dx - a.shiftX) > ALIGN_DEADBAND) {
                             a.shiftX += (dx - a.shiftX) * k
                         }
-                        if (first || refreshing || alignPair >= mainIndex || abs(dy - a.shiftY) > ALIGN_DEADBAND) {
+                        if (first || refreshing || abs(dy - a.shiftY) > ALIGN_DEADBAND) {
                             a.shiftY += (dy - a.shiftY) * k
                         }
                         a.gain[0] += (g0 - a.gain[0]) * k
                         a.gain[1] += (g1 - a.gain[1]) * k
                         a.gain[2] += (g2 - a.gain[2]) * k
+                        if (first) {
+                            lateTeleFadePair = alignPair
+                            lateTeleFadeStartNs = System.nanoTime()
+                        }
                         a.aligned = true
                         a.needsRefresh = false
                         if (first) Log.d(TAG, "Pair $alignPair aligned: shift ($dx, $dy), scale=${a.scaleFix}, gains ${a.gain.joinToString()}, response $bestResp")
@@ -1597,6 +1626,7 @@ class DualZoomPipeline(
     }
 
     private fun smoothstep(x: Float) = x * x * (3 - 2 * x)
+    private fun smootherstep(x: Float) = x * x * x * (x * (x * 6f - 15f) + 10f)
 
     private fun <T> onGl(block: () -> T): T {
         if (Thread.currentThread() === thread) return block()
@@ -1607,12 +1637,12 @@ class DualZoomPipeline(
 
     private companion object {
         const val TAG = "zeMaster"
-        const val LATE_TELE_FADE_NS = 240_000_000L
-        const val LATE_WIDE_GLIDE_NS = 220_000_000L
+        const val LATE_TELE_FADE_NS = 280_000_000L
+        const val LATE_WIDE_GLIDE_NS = 240_000_000L
         // Alignment: how often (wide frames), on what, how much each new measurement counts, and
         // when one is trusted. 96x160 is 3.75x lighter than 180x320 while phaseCorrelate stays sub-pixel.
-        const val ALIGN_EVERY_FRAMES_MAIN = 8L
-        const val ALIGN_EVERY_FRAMES_UW = 18L
+        const val ALIGN_EVERY_FRAMES_MAIN = 6L
+        const val ALIGN_EVERY_FRAMES_UW = 16L
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 12L
         const val TONE_SMOOTH_ALPHA = 0.055f
@@ -1623,22 +1653,24 @@ class DualZoomPipeline(
         const val ILLUM_W = 64
         const val ILLUM_H = 112
         val ILLUM_SIZE = Size(ILLUM_W, ILLUM_H)
-        const val SMOOTHING = 0.32f
+        const val SMOOTHING = 0.24f
         const val SETTLED_UW_SMOOTHING = 0.08f
-        const val ALIGN_DEADBAND = 0.010f
-        const val MIN_RESPONSE = 0.10
-        const val MIN_RESPONSE_SETTLED = 0.18
-        const val MIN_RESPONSE_SCALE = 0.16
+        const val ALIGN_DEADBAND = 0.008f
+        const val OUTLIER_JUMP = 0.055f
+        const val OUTLIER_AGREE = 0.025f
+        const val MIN_RESPONSE = 0.15
+        const val MIN_RESPONSE_SETTLED = 0.22
+        const val MIN_RESPONSE_SCALE = 0.20
         const val MAX_SHIFT = 0.25f
-        // Max shift applied directly to UW / Tele to lock their optical center onto 1x without over-cropping.
-        const val MAX_ANCHOR_SHIFT = 0.15f
+        // Max shift applied directly to UW / Tele to lock their optical center onto 1x without drift.
+        const val MAX_ANCHOR_SHIFT = 0.18f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
-        // Tight, clean dual-stream crossfade windows matching 0.82x..1.0x (UW <-> Main)
-        // and 4.50x..5.0x (Main <-> Tele) so the narrower lens already fills >= 90% of the frame.
+        // Smooth dual-stream crossfade windows: 0.80x..1.0x (UW <-> Main) and 4.00x..5.0x (Main <-> Tele)
+        // with quintic smootherstep so 1x <-> 5x transitions glide cleanly with zero snap/jerk.
         const val ALIGN_FROM_FRACTION = 0.12f
-        const val SWITCH_START_UW = 0.82f
-        const val SWITCH_START_TELE = 0.90f
+        const val SWITCH_START_UW = 0.80f
+        const val SWITCH_START_TELE = 0.80f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele
         // melts seamlessly over it across a wide feathered radial/edge window with two-way color match.

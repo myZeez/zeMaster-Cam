@@ -17,6 +17,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.Surface
 import android.view.TextureView
@@ -358,6 +359,21 @@ class MainActivity : AppCompatActivity() {
             prefs.edit { putInt(PREF_GRID, gridMode.ordinal) }
             updateModeUi()
         }
+        binding.flashToggle.setOnClickListener {
+            if (!camera.flashAvailable || currentLens.front) return@setOnClickListener
+            if (mode == Mode.VIDEO) {
+                camera.setVideoTorch(!camera.videoTorchEnabled)
+            } else {
+                if (isBusy()) return@setOnClickListener
+                val next = when (camera.flashMode) {
+                    CameraController.FlashMode.OFF -> CameraController.FlashMode.AUTO
+                    CameraController.FlashMode.AUTO -> CameraController.FlashMode.ON
+                    CameraController.FlashMode.ON -> CameraController.FlashMode.OFF
+                }
+                camera.setFlashMode(next)
+            }
+            updateModeUi()
+        }
         binding.aiToggle.setOnClickListener {
             if (isBusy()) return@setOnClickListener
             aiEnhanceEnabled = !aiEnhanceEnabled
@@ -528,6 +544,23 @@ class MainActivity : AppCompatActivity() {
         camera.release()
         saver.release()
         super.onDestroy()
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            if (event.repeatCount == 0 && cameraStarted && binding.shutterButton.isEnabled) {
+                binding.shutterButton.performClick()
+            }
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     private fun hasPermissions() = requiredPermissions.all(::isGranted)
@@ -1024,6 +1057,23 @@ class MainActivity : AppCompatActivity() {
         binding.watermarkToggle.setText(watermarkStyle.chipLabelRes)
         binding.gridToggle.setText(gridMode.labelRes)
         binding.gridToggle.isSelected = gridMode != GridOverlayView.Mode.OFF
+        val showFlash = !currentLens.front && camera.flashAvailable
+        binding.flashToggle.visibility = if (showFlash) View.VISIBLE else View.GONE
+        if (showFlash) {
+            if (video) {
+                binding.flashToggle.setText(if (camera.videoTorchEnabled) R.string.flash_on else R.string.flash_off)
+                binding.flashToggle.isSelected = camera.videoTorchEnabled
+            } else {
+                binding.flashToggle.setText(
+                    when (camera.flashMode) {
+                        CameraController.FlashMode.OFF -> R.string.flash_off
+                        CameraController.FlashMode.AUTO -> R.string.flash_auto
+                        CameraController.FlashMode.ON -> R.string.flash_on
+                    },
+                )
+                binding.flashToggle.isSelected = camera.flashMode != CameraController.FlashMode.OFF
+            }
+        }
         binding.aiToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
         binding.aiToggle.isSelected = aiEnhanceEnabled
         binding.toneToggle.visibility = if (video && !currentLens.front && profile.gpuVideoPipeline) View.VISIBLE else View.GONE

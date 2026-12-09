@@ -72,6 +72,8 @@ class CameraController(context: Context) {
 
     enum class Mode { PHOTO, VIDEO }
 
+    enum class FlashMode { OFF, AUTO, ON }
+
     /** One shutter press. The caller owns [raw] and must close it (ImageSaver.saveDng does). */
     class CaptureOutput(
         val jpeg: ByteArray,
@@ -237,6 +239,15 @@ class CameraController(context: Context) {
     // when exposure is in Auto; the GPU local tone mapper restores shadows by the matching amount.
     @Volatile
     private var hdrAutoEvSteps = 0
+    @Volatile
+    var flashAvailable: Boolean = false
+        private set
+    @Volatile
+    var flashMode: FlashMode = FlashMode.OFF
+        private set
+    @Volatile
+    var videoTorchEnabled: Boolean = false
+        private set
     var mode = Mode.PHOTO
         private set
 
@@ -383,6 +394,7 @@ class CameraController(context: Context) {
             activeArrayHeight = rect.height().coerceAtLeast(1).toFloat()
         }
         val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        flashAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         val focalMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
         if (physSize != null && focalMm != null && physSize.width > 0.5f && focalMm > 0.5f) {
             opticalFocalV1x = (focalMm / physSize.width).coerceIn(0.30f, 2.5f)
@@ -817,6 +829,18 @@ class CameraController(context: Context) {
         submitPreviewRequest()
     }
 
+    fun setFlashMode(newMode: FlashMode) {
+        if (flashMode == newMode) return
+        flashMode = newMode
+        if (mode == Mode.PHOTO) submitPreviewRequest()
+    }
+
+    fun setVideoTorch(enabled: Boolean) {
+        if (videoTorchEnabled == enabled) return
+        videoTorchEnabled = enabled
+        if (mode == Mode.VIDEO) submitPreviewRequest()
+    }
+
     fun setRecording(enabled: Boolean) {
         recording = enabled
         Log.d(TAG, "Recording ${if (enabled) "start" else "stop"} on ${lens.key}, video ${info.videoSize}, preview ${info.videoPreviewSize}")
@@ -884,7 +908,7 @@ class CameraController(context: Context) {
                 set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, faceDetectMode)
             }
             applySessionKeys(this)
-            applyExposure(this)
+            applyExposure(this, repeating = repeating)
             applyFocus(this)
             applyWhiteBalance(this)
             // HIGH_QUALITY may slow the frame rate, so photo preview shows FAST instead;
@@ -892,11 +916,25 @@ class CameraController(context: Context) {
             applyProcessing(this, previewOnly = repeating && mode == Mode.PHOTO)
         }
 
-    private fun applyExposure(builder: CaptureRequest.Builder) {
+    private fun applyExposure(builder: CaptureRequest.Builder, repeating: Boolean) {
         val s = settings
         val video = mode == Mode.VIDEO
         if (s.exposureAuto || !capabilities.manualExposure) {
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            val aeMode = when {
+                !flashAvailable || video -> CaptureRequest.CONTROL_AE_MODE_ON
+                flashMode == FlashMode.ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                flashMode == FlashMode.AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                else -> CaptureRequest.CONTROL_AE_MODE_ON
+            }
+            builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+            if (flashAvailable) {
+                val hwFlash = when {
+                    video && videoTorchEnabled -> CaptureRequest.FLASH_MODE_TORCH
+                    !video && !repeating && flashMode == FlashMode.ON -> CaptureRequest.FLASH_MODE_SINGLE
+                    else -> CaptureRequest.FLASH_MODE_OFF
+                }
+                builder.set(CaptureRequest.FLASH_MODE, hwFlash)
+            }
             val ev = capabilities.evRange
             val extra = if (video && videoHdrEnabled) hdrAutoEvSteps else 0
             if (ev != null) {
@@ -908,6 +946,14 @@ class CameraController(context: Context) {
             return
         }
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        if (flashAvailable) {
+            val hwFlash = when {
+                video && videoTorchEnabled -> CaptureRequest.FLASH_MODE_TORCH
+                !video && !repeating && flashMode == FlashMode.ON -> CaptureRequest.FLASH_MODE_SINGLE
+                else -> CaptureRequest.FLASH_MODE_OFF
+            }
+            builder.set(CaptureRequest.FLASH_MODE, hwFlash)
+        }
         builder.set(CaptureRequest.SENSOR_SENSITIVITY, s.iso)
         if (video) {
             // Fixed frame duration keeps the encoder at a steady frame rate.

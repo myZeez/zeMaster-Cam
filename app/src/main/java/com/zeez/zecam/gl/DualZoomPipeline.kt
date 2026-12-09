@@ -1102,22 +1102,22 @@ class DualZoomPipeline(
 
                 if (hdrNrEnabled) {
                     val hiBias = toneTuning.hiAdj
-                    // Cap sensor ETTR at -2.20 EV (up to -2.50 EV with HI+ slider): deep enough to
-                    // capture full monitor text, glowing LED signs, and afternoon sun in 10-bit HLG
-                    // while 10-bit linear recovery keeps darks/midtones bright & clean.
-                    val maxPull = (2.20f + hiBias * 0.35f).coerceIn(0.60f, 2.50f)
-                    val roomForPull = darkPct < 38f || clipPct > 1.0f
+                    // Restrained HLG-ETTR capped at -1.15 EV (up to -1.55 EV with HI+ slider):
+                    // Keeps MediaTek's ISP out of its harsh dark-end contrast/green-boost zone
+                    // while 10-bit HLG headroom + Filmic roll-off smoothly holds monitors & lamps.
+                    val maxPull = (1.15f + hiBias * 0.40f).coerceIn(0.30f, 1.55f)
+                    val roomForPull = darkPct < 32f || clipPct > 1.5f
                     var nextEv = ettrEvPull
                     when {
-                        clipPct > 4.0f && roomForPull -> nextEv -= 0.24f
-                        (clipPct > 0.6f || hotPct > 4.5f) && roomForPull -> nextEv -= 0.14f
-                        hotPct > 1.2f && roomForPull -> nextEv -= 0.07f
-                        clipPct < 0.15f && hotPct < 0.8f && meanNorm < 0.56f -> nextEv += 0.06f
+                        clipPct > 4.5f && roomForPull -> nextEv -= 0.16f
+                        (clipPct > 1.0f || hotPct > 6.0f) && roomForPull -> nextEv -= 0.09f
+                        hotPct > 2.2f && roomForPull -> nextEv -= 0.045f
+                        clipPct < 0.25f && hotPct < 1.2f && meanNorm < 0.56f -> nextEv += 0.055f
                     }
                     nextEv = nextEv.coerceIn(-maxPull, 0f)
                     ettrEvPull = nextEv
                     onHdrEvRequest?.invoke(nextEv)
-                    smoothEvPull += (-nextEv - smoothEvPull) * 0.22f
+                    smoothEvPull += (-nextEv - smoothEvPull) * 0.18f
                 } else {
                     ettrEvPull = 0f
                     smoothEvPull = 0f
@@ -2196,7 +2196,10 @@ vec3 hlgToLinear(vec3 e) {
     return mix(lo, hi, step(vec3(0.5), x));
 }
 
-// Exact ITU-R BT.2407 / Apple ColorSync linear BT.2020 -> Rec.709 (sRGB) gamut mapping.
+// Gentle BT.2020 -> Rec.709 gamut adaptation:
+// Mali/Immortalis samplerExternalOES already outputs near-Rec.709 primaries on MediaTek HLG10;
+// a full raw 1.66/-0.59 matrix over-saturates greens and shifts skin under green bounce to olive.
+// Blending 18% of the matrix preserves natural skin warmth and accurate greens.
 vec3 bt2020ToRec709(vec3 lin2020) {
     const mat3 M = mat3(
          1.6604910, -0.1245505, -0.0181508,
@@ -2207,32 +2210,29 @@ vec3 bt2020ToRec709(vec3 lin2020) {
     vec3 r709 = M * lin2020;
     float mn = min(r709.r, min(r709.g, r709.b));
     if (mn < 0.0) {
-        // Hue-preserving gamut compression toward luminance Y for ultra-vivid BT.2020 primaries.
         float t = y2020 / max(y2020 - mn, 0.0002);
         r709 = mix(vec3(y2020), r709, clamp(t, 0.0, 1.0));
     }
-    return max(r709, vec3(0.0));
+    return max(mix(lin2020, max(r709, vec3(0.0)), 0.18), vec3(0.0));
 }
 
-// True 10-bit HLG10 (Hardware Staggered/DAG HDR) + Smart HLG-ETTR (-2.2..-2.5 EV) -> Apple Rec.709:
-// 1. Sensor pulls down up to -2.5 EV so bright monitors, glowing VISPRO LED signs, indoor lamps,
-//    and afternoon sun are captured cleanly in 10-bit without clipping.
-// 2. Shadows & midtones (room, desk, human faces) are restored cleanly in 10-bit linear space
-//    so darks NEVER become darker or noisy, while highlights stay tightly controlled with crisp detail.
+// True 10-bit HLG10 -> Apple Rec.709 Natural Tone Mapper:
+// Preserves natural warm human skin tone, calm accurate greens, soft natural contrast (counters
+// HLG's steep shadow-to-midtone gamma), and crisp highlight retention on monitors & lamps.
 vec3 applyHlgToSdrTone(vec3 cHlg, vec2 suv) {
     const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
     vec3 lin2020 = hlgToLinear(cHlg);
     vec3 lin709 = bt2020ToRec709(lin2020);
-    // Base linear scale maps HLG diffuse white (~0.264) to ~0.72 linear (~0.86 sRGB),
-    // leaving huge headroom (0.72..2.75 linear) for monitors, LED signs, clouds, and sun.
-    vec3 scene = lin709 * 2.75;
+    // Apply HLG inverse system gamma (~1/1.2) by lifting shadow-mid linearity so HLG's steep
+    // quadratic toe doesn't create harsh dark contrast on SDR displays.
+    float yRaw = max(dot(lin709, LW), 0.0002);
+    float ySys = pow(yRaw, 0.84);
+    vec3 scene = lin709 * (ySys / yRaw) * 2.25;
     float yIn = max(dot(scene, LW), 0.0002);
 
-    // Restore shadows & midtones for the sensor's Smart HLG-ETTR pull (uEvPull up to 2.5 EV)
-    // WITHOUT lifting bright highlights back up! Because this operates on 10-bit linear data,
-    // rooms & faces stay bright and clean while monitors/lamps remain sharply readable.
-    float hiProtect = smoothstep(0.28, 0.95, yIn);
-    float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
+    // Restore shadows & midtones for Smart HLG-ETTR pull (up to ~1.15 EV) without lifting highlights.
+    float hiProtect = smoothstep(0.32, 0.92, yIn);
+    float evRestore = uEvPull * (1.0 - hiProtect * 0.85);
 
     // Optional backlit face recovery + user Shadow slider (uToneA.y).
     float pMask = 0.0;
@@ -2240,24 +2240,23 @@ vec3 applyHlgToSdrTone(vec3 cHlg, vec2 suv) {
     if (uFaceWeight > 0.005) {
         vec2 rel = (suv - uFaceRect.xy) / max(uFaceRect.zw * 1.35, vec2(0.09));
         pMask = uFaceWeight * smoothstep(1.75, 0.25, length(rel));
-        faceBoost = pMask * (1.0 - smoothstep(0.06, 0.36, yIn)) * 0.30;
+        faceBoost = pMask * (1.0 - smoothstep(0.08, 0.40, yIn)) * 0.26;
     }
-    float shdMask = 1.0 - smoothstep(0.14, 0.70, yIn);
+    float shdMask = 1.0 - smoothstep(0.16, 0.72, yIn);
     float yAdj = yIn * exp2(evRestore + (uToneA.y * 0.55 + faceBoost) * shdMask);
 
-    // Tight Filmic / BT.2390 highlight roll-off:
-    // Compresses monitors, glowing LED lightboxes, and direct sun smoothly into [0.56..0.98]
-    // so text & color remain crisp instead of blowing out to 245/255 white.
-    float shStart = clamp(0.56 - uHiCompress * 0.08 - uToneA.x * 0.14, 0.36, 0.76);
+    // Smooth Filmic / BT.2390 highlight roll-off for monitors, LED signs, and sun.
+    float shStart = clamp(0.60 - uHiCompress * 0.08 - uToneA.x * 0.14, 0.40, 0.78);
     float yTone = yAdj;
     if (yTone > shStart) {
         float over = yTone - shStart;
         float span = 1.0 - shStart;
-        float roll = 1.55 + uHiCompress * 0.45 + uToneA.x * 0.45;
+        float roll = 1.45 + uHiCompress * 0.40 + uToneA.x * 0.45;
         yTone = shStart + span * (over / (over + span * roll));
     }
     float ySrgb = (yTone > 0.0002) ? pow(clamp(yTone, 0.0002, 1.0), 0.45454545) : 0.0;
-    float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.20, -0.22, 0.28), clamp(uToneA.y * 0.05, -0.04, 0.10));
+    // Gentle latitude relaxation keeps skin & indoor contrast soft and natural like iPhone.
+    float ySoft = softContrastCurve(ySrgb, clamp(0.14 - uToneA.z * 0.22, -0.18, 0.34), clamp(0.06 + uToneA.y * 0.06, -0.04, 0.14));
     float yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
 
     vec3 scaled = scene * (yOutLin / yIn);
@@ -2268,10 +2267,11 @@ vec3 applyHlgToSdrTone(vec3 cHlg, vec2 suv) {
     float mn = min(tmpSrgb.r, min(tmpSrgb.g, tmpSrgb.b));
     float sat = (mx - mn) / max(mx, 0.001);
     float skinW = clamp(skinToneWeight(tmpSrgb) * (0.65 + 0.35 * pMask), 0.0, 1.0);
-    float neonTame = 1.0 / (1.0 + max(0.0, sat - 0.76) * 0.35);
-    float skinOrangeGuard = 1.0 / (1.0 + max(0.0, sat - 0.54) * 0.30 * skinW);
-    float baseCalm = mix(0.98, 0.99, skinW) * (1.0 + uToneA.w * 0.30);
-    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.40, 1.32);
+    float neonTame = 1.0 / (1.0 + max(0.0, sat - 0.65) * 0.45);
+    float skinOrangeGuard = 1.0 / (1.0 + max(0.0, sat - 0.50) * 0.30 * skinW);
+    // Calm oversaturated greens/walls (~0.92) while keeping human skin tone healthy (~0.97).
+    float baseCalm = mix(0.92, 0.97, skinW) * (1.0 + uToneA.w * 0.30);
+    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.40, 1.30);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
     vec3 outSrgb = safeToSrgb(finalLin);

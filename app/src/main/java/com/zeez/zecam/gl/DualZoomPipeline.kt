@@ -207,6 +207,8 @@ class DualZoomPipeline(
     private var smoothFaceRv = 0.22f
     private val lumaSmall = GlTarget()
     private val lumaBytes = ByteArray(SMALL_W * SMALL_H * 4)
+    private val illumReadback = ByteBuffer.allocateDirect(ILLUM_W * ILLUM_H * 4).order(ByteOrder.nativeOrder())
+    private val illumBytes = ByteArray(ILLUM_W * ILLUM_H * 4)
     private val lumaHist = IntArray(256)
     private val lumaInFlight = AtomicBoolean(false)
     private var lumaFrameCounter = 0L
@@ -776,21 +778,27 @@ class DualZoomPipeline(
         if (needBlit) {
             egl.makeCurrent(previewSurface)
             if (directOesMode) {
-                // Zero-copy, ZERO-readback direct-OES path (Mali-G615 MC2):
-                // - MediaTek hardware ISP 3DNR cleans temporal noise in silicon (0% GPU cost).
-                // - Scene ETTR & tone params come from hardware ISO/shutter (0.00 ms, zero GL stall!).
-                // - GPU builds tiny 64x112 illumination map and shades OES -> Encoder in 1 pass.
-                if (fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)) {
+                // Zero-copy direct-OES path:
+                // - On 2-core GPUs (forceFastTnr): zero readback (metadata-only tone params).
+                // - On 10-bit HLG10 flagship (Xiaomi 15T Pro): reads the tiny 64x112 illumB copy
+                //   every ~160ms to drive Smart HLG-ETTR (up to -2.2..-2.5 EV) for bright indoor
+                //   monitors, LED lightboxes, and direct sun while preserving bright 10-bit shadows.
+                val runHlgLuma = hlg10Input && !forceFastTnr && fromCamera &&
+                    (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)
+                if (!hlg10Input && fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)) {
                     updateToneFromExposureMeta()
                 }
-                if (usePost) {
+                if (usePost || runHlgLuma) {
                     val copy = copyProgram
                     if (copy != null) {
                         illumB.bind()
                         GLES30.glViewport(0, 0, ILLUM_W, ILLUM_H)
                         copy.draw(inputs[0].oes, inputs[0].matrix)
+                        if (runHlgLuma) {
+                            analyzeHlgIllumAsync()
+                        }
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                        buildIlluminationMap(illumB.texture)
+                        if (usePost) buildIlluminationMap(illumB.texture)
                     }
                 }
                 outputTex = inputs[0].oes
@@ -1047,6 +1055,80 @@ class DualZoomPipeline(
             it.evPull = ettrEvPull
             it.shadowLift = smoothShadowLift
             it.hiCompress = smoothHiCompress
+        }
+    }
+
+    /**
+     * Reads the already-rendered tiny 64x112 HLG10 frame (28 KB, ~0.08 ms on Immortalis-G925)
+     * and drives Smart HLG-ETTR (up to -2.2..-2.5 EV) off-thread whenever bright monitors,
+     * LED lightboxes, indoor lamps, or direct sun approach HLG ceiling, while 10-bit linear
+     * shadow/midtone restoration keeps the room & faces bright and clean (never dark).
+     */
+    private fun analyzeHlgIllumAsync() {
+        if (!lumaInFlight.compareAndSet(false, true)) return
+        illumReadback.position(0)
+        GLES30.glReadPixels(0, 0, ILLUM_W, ILLUM_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, illumReadback)
+        illumReadback.position(0)
+        illumReadback.get(illumBytes)
+        alignExecutor.execute {
+            try {
+                val total = ILLUM_W * ILLUM_H
+                var hiHot = 0
+                var hiClip = 0
+                var darkPx = 0
+                var sumMax = 0L
+                var i = 0
+                while (i < illumBytes.size) {
+                    val r = illumBytes[i].toInt() and 0xff
+                    val g = illumBytes[i + 1].toInt() and 0xff
+                    val b = illumBytes[i + 2].toInt() and 0xff
+                    val mx = maxOf(r, maxOf(g, b))
+                    sumMax += mx
+                    if (mx >= 218) hiHot++
+                    if (mx >= 242) hiClip++
+                    if (mx <= 22) darkPx++
+                    i += 4
+                }
+                val hotPct = hiHot * 100f / total
+                val clipPct = hiClip * 100f / total
+                val meanNorm = sumMax.toFloat() / (total * 255f)
+                val darkPct = darkPx * 100f / total
+
+                if (hdrNrEnabled) {
+                    val hiBias = toneTuning.hiAdj
+                    // Cap sensor ETTR at -2.20 EV (up to -2.50 EV with HI+ slider): deep enough to
+                    // capture full monitor text, glowing LED signs, and afternoon sun in 10-bit HLG
+                    // while 10-bit linear recovery keeps darks/midtones bright & clean.
+                    val maxPull = (2.20f + hiBias * 0.35f).coerceIn(0.60f, 2.50f)
+                    val roomForPull = darkPct < 38f || clipPct > 1.0f
+                    var nextEv = ettrEvPull
+                    when {
+                        clipPct > 4.0f && roomForPull -> nextEv -= 0.24f
+                        (clipPct > 0.6f || hotPct > 4.5f) && roomForPull -> nextEv -= 0.14f
+                        hotPct > 1.2f && roomForPull -> nextEv -= 0.07f
+                        clipPct < 0.15f && hotPct < 0.8f && meanNorm < 0.56f -> nextEv += 0.06f
+                    }
+                    nextEv = nextEv.coerceIn(-maxPull, 0f)
+                    ettrEvPull = nextEv
+                    onHdrEvRequest?.invoke(nextEv)
+                    smoothEvPull += (-nextEv - smoothEvPull) * 0.22f
+                } else {
+                    ettrEvPull = 0f
+                    smoothEvPull = 0f
+                }
+
+                val targetCompress = (0.28f + (hotPct / 25f) + (clipPct / 8f) + toneTuning.hiAdj * 0.25f)
+                    .coerceIn(0.18f, 0.95f)
+                smoothHiCompress += (targetCompress - smoothHiCompress) * 0.16f
+                telemetry?.let { t ->
+                    t.evPull = ettrEvPull
+                    t.clipPct = clipPct
+                    t.lumaMeanPct = meanNorm * 100f
+                    t.hiCompress = smoothHiCompress
+                }
+            } finally {
+                lumaInFlight.set(false)
+            }
         }
     }
 
@@ -2100,17 +2182,25 @@ vec3 bt2020ToRec709(vec3 lin2020) {
     return max(r709, vec3(0.0));
 }
 
-// True 10-bit HLG10 (Hardware Staggered/DAG HDR) -> Apple Rec.709 8-bit SDR Tone Mapper:
-// Preserves real hardware highlight detail (crisp afternoon sun disc, textured clouds, deep blue sky)
-// while delivering 100% IG/WA-compatible 8-bit Rec.709 output with zero post-recording export wait.
+// True 10-bit HLG10 (Hardware Staggered/DAG HDR) + Smart HLG-ETTR (-2.2..-2.5 EV) -> Apple Rec.709:
+// 1. Sensor pulls down up to -2.5 EV so bright monitors, glowing VISPRO LED signs, indoor lamps,
+//    and afternoon sun are captured cleanly in 10-bit without clipping.
+// 2. Shadows & midtones (room, desk, human faces) are restored cleanly in 10-bit linear space
+//    so darks NEVER become darker or noisy, while highlights stay tightly controlled with crisp detail.
 vec3 applyHlgToSdrTone(vec3 cHlg, vec2 suv) {
     const vec3 LW = vec3(0.2126, 0.7152, 0.0722);
     vec3 lin2020 = hlgToLinear(cHlg);
     vec3 lin709 = bt2020ToRec709(lin2020);
-    // Scale scene-referred linear light so HLG diffuse white (~0.264) maps cleanly to ~0.90,
-    // leaving 0.90..3.40 of real 10-bit hardware highlight headroom above SDR white!
-    vec3 scene = lin709 * 3.40;
+    // Base linear scale maps HLG diffuse white (~0.264) to ~0.72 linear (~0.86 sRGB),
+    // leaving huge headroom (0.72..2.75 linear) for monitors, LED signs, clouds, and sun.
+    vec3 scene = lin709 * 2.75;
     float yIn = max(dot(scene, LW), 0.0002);
+
+    // Restore shadows & midtones for the sensor's Smart HLG-ETTR pull (uEvPull up to 2.5 EV)
+    // WITHOUT lifting bright highlights back up! Because this operates on 10-bit linear data,
+    // rooms & faces stay bright and clean while monitors/lamps remain sharply readable.
+    float hiProtect = smoothstep(0.28, 0.95, yIn);
+    float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
 
     // Optional backlit face recovery + user Shadow slider (uToneA.y).
     float pMask = 0.0;
@@ -2118,18 +2208,21 @@ vec3 applyHlgToSdrTone(vec3 cHlg, vec2 suv) {
     if (uFaceWeight > 0.005) {
         vec2 rel = (suv - uFaceRect.xy) / max(uFaceRect.zw * 1.35, vec2(0.09));
         pMask = uFaceWeight * smoothstep(1.75, 0.25, length(rel));
-        faceBoost = pMask * (1.0 - smoothstep(0.06, 0.32, yIn)) * 0.28;
+        faceBoost = pMask * (1.0 - smoothstep(0.06, 0.36, yIn)) * 0.30;
     }
-    float shdMask = 1.0 - smoothstep(0.12, 0.65, yIn);
-    float yAdj = yIn * exp2((uToneA.y * 0.55 + faceBoost) * shdMask);
+    float shdMask = 1.0 - smoothstep(0.14, 0.70, yIn);
+    float yAdj = yIn * exp2(evRestore + (uToneA.y * 0.55 + faceBoost) * shdMask);
 
-    // Smooth scene-referred highlight compression (0.68..3.40 -> 0.68..1.00) with user HI slider.
-    float shStart = clamp(0.68 - uToneA.x * 0.16, 0.44, 0.86);
+    // Tight Filmic / BT.2390 highlight roll-off:
+    // Compresses monitors, glowing LED lightboxes, and direct sun smoothly into [0.56..0.98]
+    // so text & color remain crisp instead of blowing out to 245/255 white.
+    float shStart = clamp(0.56 - uHiCompress * 0.08 - uToneA.x * 0.14, 0.36, 0.76);
     float yTone = yAdj;
     if (yTone > shStart) {
         float over = yTone - shStart;
         float span = 1.0 - shStart;
-        yTone = shStart + span * (over / (over + span * (1.12 + uToneA.x * 0.30)));
+        float roll = 1.55 + uHiCompress * 0.45 + uToneA.x * 0.45;
+        yTone = shStart + span * (over / (over + span * roll));
     }
     float ySrgb = (yTone > 0.0002) ? pow(clamp(yTone, 0.0002, 1.0), 0.45454545) : 0.0;
     float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.20, -0.22, 0.28), clamp(uToneA.y * 0.05, -0.04, 0.10));

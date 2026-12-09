@@ -35,12 +35,13 @@ object HdrMerger {
     enum class Look(val evSteps: List<Float>) {
         /**
          * Highlight recovery only: no frame brighter than EV0, so shadows stay where the normal
-         * photo had them. -4.5 EV and -2 EV recover bright sky and windows smoothly.
+         * photo had them. Smooth 1.6 EV spacing (-3.2 / -1.6 / 0) recovers sky/windows cleanly
+         * without wide Mertens pyramid white-halo bands along dark roofs or window frames.
          */
-        NATURAL(listOf(-4.5f, -2.0f, 0f)),
+        NATURAL(listOf(-3.2f, -1.6f, 0f)),
 
-        /** Balanced 3-frame HDR+: recovers highlights (-4 EV) and lifts deep shadows (+2 EV). */
-        BRIGHT(listOf(-4.0f, 0f, 2.0f)),
+        /** Balanced 3-frame HDR+: recovers highlights (-3.0 EV) and lifts deep shadows (+1.5 EV). */
+        BRIGHT(listOf(-3.0f, 0f, 1.5f)),
     }
 
     private const val TAG = "zeMaster"
@@ -102,7 +103,10 @@ object HdrMerger {
                 clock.mark("align")
                 deghostHalf(alignedHalf, referenceIndex, deghostedHalf)
                 clock.mark("deghost")
-                Photo.createMergeMertens(1f, 1f, 1f).process(deghostedHalf, fusedHalf)
+                // Low contrast weight (0.15f) prevents blown-out high-contrast silhouette edges
+                // (dark roof/window frame against bright sky) in the EV0 frame from stealing
+                // Laplacian pyramid weight and producing bright white halo borders.
+                Photo.createMergeMertens(0.15f, 0.85f, 1.0f).process(deghostedHalf, fusedHalf)
                 restoreFullResDetail(fusedHalf, refFull, halfRef, out)
                 clock.mark("fuse")
                 if (look == Look.NATURAL) matchBrightness(out, refFull)

@@ -1050,14 +1050,18 @@ vec3 applyAppleTone(vec3 c, float envLuma, bool hdrOn) {
     float ySrgb = pow(yLin, 0.45454545);
     float yOutLin;
     if (hdrOn) {
-        float guide = mix(envLuma, ySrgb, 0.12);
+        float edgeGap = abs(ySrgb - envLuma);
+        float edgeSnap = smoothstep(0.10, 0.28, edgeGap);
+        float guide = mix(mix(envLuma, ySrgb, 0.25), ySrgb, edgeSnap);
         float shdStops = uEvPull * 1.14 + uShadowLift + 0.06 + uToneA.y * 0.55;
         float midStops = uEvPull * 0.94 + uShadowLift * 0.08 + uToneA.y * 0.14;
         float hiStops = -uHiCompress * 0.34 - uToneA.x * 0.32;
         float wMid = smoothstep(0.08, 0.44, guide);
         float wHi = smoothstep(0.50, 0.84, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
-        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma);
+        float pixelHiGuard = smoothstep(0.54, 0.80, ySrgb);
+        stops = mix(stops, min(stops, hiStops), pixelHiGuard);
+        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma) * (1.0 - edgeSnap);
         float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
         stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0)) * uToneB.y;
         float bpLo = clamp(0.025 - uToneA.y * 0.012, 0.008, 0.055);

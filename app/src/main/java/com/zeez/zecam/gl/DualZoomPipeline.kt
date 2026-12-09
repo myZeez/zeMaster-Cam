@@ -1834,8 +1834,12 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
 
     float pMask = 0.0;
     if (hdrOn) {
-        // Wide smooth illumination guide (88% blurred env + 12% pixel) -> zero halo rings.
-        float guide = mix(envLuma, ySrgb, 0.12);
+        // Edge-aware illumination guide: when a bright sky/window pixel sits next to a dark
+        // roof or window frame (large |ySrgb - envLuma|), snap guide to ySrgb so the dark edge
+        // NEVER bleeds shadow-lift into adjacent highlights (eliminates white halo bands!).
+        float edgeGap = abs(ySrgb - envLuma);
+        float edgeSnap = smoothstep(0.10, 0.28, edgeGap);
+        float guide = mix(mix(envLuma, ySrgb, 0.25), ySrgb, edgeSnap);
         // Adaptive backlit human face + upper-body recovery:
         // Scales with backlight strength (bright background vs dark face) using a wide soft feather
         // so backlit portraits stay naturally lit without any oval halo.
@@ -1855,10 +1859,13 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         float wMid = smoothstep(0.08, 0.44, guide);
         float wHi = smoothstep(0.50, 0.84, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
+        // Hard highlight guard: bright sky pixels (>0.54) never receive shadow/midtone lift.
+        float pixelHiGuard = smoothstep(0.54, 0.80, ySrgb);
+        stops = mix(stops, min(stops, hiStops), pixelHiGuard);
 
         // Local highlight micro-contrast preservation (clouds vs blue sky, crisp sun disc):
-        // Active ONLY when both pixel & neighborhood are bright (zero dark halo on silhouettes).
-        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma);
+        // Gated by (1.0 - edgeSnap) so dark roof/window silhouettes NEVER create a white border.
+        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma) * (1.0 - edgeSnap);
         float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
         stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0)) * uToneB.y;
 
@@ -2073,7 +2080,9 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
 
     float pMask = 0.0;
     if (hdrOn) {
-        float guide = mix(envLuma, ySrgb, 0.12);
+        float edgeGap = abs(ySrgb - envLuma);
+        float edgeSnap = smoothstep(0.10, 0.28, edgeGap);
+        float guide = mix(mix(envLuma, ySrgb, 0.25), ySrgb, edgeSnap);
         float faceFill = 0.0;
         if (uFaceWeight > 0.005) {
             vec2 rel = (suv - uFaceRect.xy) / max(uFaceRect.zw * 1.35, vec2(0.09));
@@ -2088,8 +2097,10 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         float wMid = smoothstep(0.08, 0.44, guide);
         float wHi = smoothstep(0.50, 0.84, guide);
         float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
+        float pixelHiGuard = smoothstep(0.54, 0.80, ySrgb);
+        stops = mix(stops, min(stops, hiStops), pixelHiGuard);
 
-        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma);
+        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma) * (1.0 - edgeSnap);
         float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
         stops += hiLocal * hiDetailMask * (0.40 + 0.50 * clamp(uHiCompress, 0.0, 1.0)) * uToneB.y;
 

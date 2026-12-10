@@ -1052,20 +1052,24 @@ vec3 applyAppleTone(vec3 c, float envLuma, bool hdrOn) {
     float ySrgb = pow(yLin, 0.45454545);
     float yOutLin;
     if (hdrOn) {
-        float shdWeight = 1.0 - smoothstep(0.10, 0.44, ySrgb);
+        float shdWeight = 1.0 - smoothstep(0.08, 0.38, ySrgb);
         float blackProtect = smoothstep(0.012, 0.065, ySrgb);
         float shdStops = (uShadowLift + uToneA.y * 0.45) * shdWeight * blackProtect;
-        float hiWeight = smoothstep(0.60, 0.92, ySrgb);
+        float hiWeight = smoothstep(0.62, 0.94, ySrgb);
         float hiStops = -uToneA.x * 0.28 * hiWeight;
         float yHdr = yLin * exp2(shdStops + hiStops);
-        float shStart = clamp(0.86 - uHiCompress * 0.14 - uToneA.x * 0.10, 0.62, 0.94);
-        if (yHdr > shStart) {
-            float d = 1.0 - shStart;
-            yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
+        if (uToneA.x > 0.01) {
+            float shStart = clamp(0.86 - uToneA.x * 0.16, 0.62, 0.94);
+            if (yHdr > shStart) {
+                float d = 1.0 - shStart;
+                yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
+            }
+        } else if (yHdr > 1.0) {
+            yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        float hdrRelax = clamp(0.08 - uToneA.z * 0.24, -0.22, 0.36);
-        float hdrToe = clamp(0.03 + uToneA.y * 0.06, -0.05, 0.14);
+        float hdrRelax = clamp(-uToneA.z * 0.24, -0.22, 0.36);
+        float hdrToe = clamp(0.02 + uToneA.y * 0.06, -0.05, 0.14);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {

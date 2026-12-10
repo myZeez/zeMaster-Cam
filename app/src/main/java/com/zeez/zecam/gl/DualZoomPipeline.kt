@@ -1932,25 +1932,31 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        // Gentle shadow-only lift (leaves midtones & overcast sky completely untouched so
-        // brightness stays rock-solid when panning across bright sky and shaded walls).
-        float shdWeight = 1.0 - smoothstep(0.10, 0.44, ySrgb);
+        // Gentle shadow-only lift (leaves midtones, clouds, and pure white sky 100% untouched
+        // so bright sky stays crisp luminous white with ZERO muddy grey fade veil).
+        float shdWeight = 1.0 - smoothstep(0.08, 0.38, ySrgb);
         float blackProtect = smoothstep(0.012, 0.065, ySrgb);
         float shdStops = (uShadowLift + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
-        float hiWeight = smoothstep(0.60, 0.92, ySrgb);
+        float hiWeight = smoothstep(0.62, 0.94, ySrgb);
         float hiStops = -uToneA.x * 0.28 * hiWeight;
         float yHdr = yLin * exp2(shdStops + hiStops);
 
-        // Soft high-knee shoulder (>0.84) protects bright highlights without turning sky grey.
-        float shStart = clamp(0.86 - uHiCompress * 0.14 - uToneA.x * 0.10, 0.62, 0.94);
-        if (yHdr > shStart) {
-            float d = 1.0 - shStart;
-            yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
+        // Soft roll-off ONLY for values that actually exceed 1.0 (or when user drags HI+ slider).
+        // Never compress 1.0 white down to ~0.94 grey in 8-bit SDR!
+        if (uToneA.x > 0.01) {
+            float shStart = clamp(0.86 - uToneA.x * 0.16, 0.62, 0.94);
+            if (yHdr > shStart) {
+                float d = 1.0 - shStart;
+                yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
+            }
+        } else if (yHdr > 1.0) {
+            yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        // Mild contrast relaxation counters harsh ISP contrast while keeping natural depth.
-        float hdrRelax = clamp(0.08 - uToneA.z * 0.24, -0.22, 0.36);
-        float hdrToe = clamp(0.03 + uToneA.y * 0.06, -0.05, 0.14);
+        // Zero default contrast flattening (relax = 0.0) so clouds & highlights keep full crisp
+        // native separation; CON / SHD sliders remain live for manual adjustment.
+        float hdrRelax = clamp(-uToneA.z * 0.24, -0.22, 0.36);
+        float hdrToe = clamp(0.02 + uToneA.y * 0.06, -0.05, 0.14);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
@@ -2242,21 +2248,25 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        float shdWeight = 1.0 - smoothstep(0.10, 0.44, ySrgb);
+        float shdWeight = 1.0 - smoothstep(0.08, 0.38, ySrgb);
         float blackProtect = smoothstep(0.012, 0.065, ySrgb);
         float shdStops = (uShadowLift + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
-        float hiWeight = smoothstep(0.60, 0.92, ySrgb);
+        float hiWeight = smoothstep(0.62, 0.94, ySrgb);
         float hiStops = -uToneA.x * 0.28 * hiWeight;
         float yHdr = yLin * exp2(shdStops + hiStops);
 
-        float shStart = clamp(0.86 - uHiCompress * 0.14 - uToneA.x * 0.10, 0.62, 0.94);
-        if (yHdr > shStart) {
-            float d = 1.0 - shStart;
-            yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
+        if (uToneA.x > 0.01) {
+            float shStart = clamp(0.86 - uToneA.x * 0.16, 0.62, 0.94);
+            if (yHdr > shStart) {
+                float d = 1.0 - shStart;
+                yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
+            }
+        } else if (yHdr > 1.0) {
+            yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0002) ? pow(clamp(yHdr, 0.0002, 1.0), 0.45454545) : 0.0;
-        float hdrRelax = clamp(0.08 - uToneA.z * 0.24, -0.22, 0.36);
-        float hdrToe = clamp(0.03 + uToneA.y * 0.06, -0.05, 0.14);
+        float hdrRelax = clamp(-uToneA.z * 0.24, -0.22, 0.36);
+        float hdrToe = clamp(0.02 + uToneA.y * 0.06, -0.05, 0.14);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {

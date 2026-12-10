@@ -589,15 +589,17 @@ class LensBlendPipeline(
         val brightFactor = (1f - (ln(exposureProduct / 40f) / ln(150f))).coerceIn(0f, 1f)
         val darkFactor = (ln(exposureProduct / 1500f) / ln(12f)).coerceIn(0f, 1f)
 
-        val targetEv = -(brightFactor * 0.65f + (1f - darkFactor) * 0.10f).coerceIn(0f, 0.75f)
-        ettrEvPull += (targetEv - ettrEvPull) * 0.10f
-        onHdrEvRequest?.invoke(ettrEvPull)
-        smoothEvPull += (-ettrEvPull - smoothEvPull) * 0.12f
+        // Never fight hardware AE with software EV jumps (prevents brightness pumping).
+        if (ettrEvPull != 0f) {
+            ettrEvPull = 0f
+            smoothEvPull = 0f
+            onHdrEvRequest?.invoke(0f)
+        }
 
-        val targetLift = (0.18f + brightFactor * 0.12f + darkFactor * 0.10f).coerceIn(0.14f, 0.34f)
-        val targetCompress = (0.16f + brightFactor * 0.22f).coerceIn(0.14f, 0.40f)
-        smoothShadowLift += (targetLift - smoothShadowLift) * 0.10f
-        smoothHiCompress += (targetCompress - smoothHiCompress) * 0.10f
+        val targetLift = (0.08f + darkFactor * 0.06f).coerceIn(0.06f, 0.14f)
+        val targetCompress = (0.10f + brightFactor * 0.12f).coerceIn(0.08f, 0.22f)
+        smoothShadowLift += (targetLift - smoothShadowLift) * 0.03f
+        smoothHiCompress += (targetCompress - smoothHiCompress) * 0.03f
         t?.let {
             it.evPull = ettrEvPull
             it.shadowLift = smoothShadowLift
@@ -1050,39 +1052,24 @@ vec3 applyAppleTone(vec3 c, float envLuma, bool hdrOn) {
     float ySrgb = pow(yLin, 0.45454545);
     float yOutLin;
     if (hdrOn) {
-        float edgeGap = abs(ySrgb - envLuma);
-        float edgeSnap = smoothstep(0.10, 0.28, edgeGap);
-        float guide = mix(mix(envLuma, ySrgb, 0.25), ySrgb, edgeSnap);
-        float effShdPull = min(uEvPull * 0.92, 1.32);
-        float effMidPull = min(uEvPull * 0.76, 1.00);
-        float shdStops = effShdPull + uShadowLift + 0.04 + uToneA.y * 0.55;
-        float midStops = effMidPull + uShadowLift * 0.06 + uToneA.y * 0.14;
-        float hiStops = -uHiCompress * 0.28 - uToneA.x * 0.32;
-        float wMid = smoothstep(0.08, 0.44, guide);
-        float wHi = smoothstep(0.48, 0.82, guide);
-        float stops = mix(mix(shdStops, midStops, wMid), hiStops, wHi);
-        float pixelHiGuard = smoothstep(0.54, 0.80, ySrgb);
-        stops = mix(stops, min(stops, hiStops), pixelHiGuard);
-        float hiDetailMask = smoothstep(0.48, 0.78, ySrgb) * smoothstep(0.45, 0.75, envLuma) * (1.0 - edgeSnap);
-        float hiLocal = clamp(ySrgb - envLuma, -0.25, 0.25);
-        stops += hiLocal * hiDetailMask * (0.42 + 0.50 * clamp(uHiCompress, 0.0, 1.0)) * uToneB.y;
-        float sunGlare = clamp((uEvPull - 0.85) * 0.55, 0.0, 1.0);
-        float bpLo = clamp(0.028 + sunGlare * 0.018 - uToneA.y * 0.012, 0.008, 0.065);
-        float bpHi = clamp(0.115 + sunGlare * 0.045 - uToneA.y * 0.035, 0.045, 0.20);
-        float blackProtect = smoothstep(bpLo, bpHi, ySrgb);
-        float yHdr = yLin * exp2(stops * blackProtect);
-        float shStart = clamp(mix(0.86, 0.76, clamp(uHiCompress, 0.0, 1.0)) - uToneA.x * 0.08, 0.62, 0.94);
+        float shdWeight = 1.0 - smoothstep(0.10, 0.44, ySrgb);
+        float blackProtect = smoothstep(0.012, 0.065, ySrgb);
+        float shdStops = (uShadowLift + uToneA.y * 0.45) * shdWeight * blackProtect;
+        float hiWeight = smoothstep(0.60, 0.92, ySrgb);
+        float hiStops = -uToneA.x * 0.28 * hiWeight;
+        float yHdr = yLin * exp2(shdStops + hiStops);
+        float shStart = clamp(0.86 - uHiCompress * 0.14 - uToneA.x * 0.10, 0.62, 0.94);
         if (yHdr > shStart) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        float hdrRelax = clamp(0.06 - sunGlare * 0.08 - uToneA.z * 0.22, -0.20, 0.34);
-        float hdrToe = clamp(0.02 - sunGlare * 0.02 + uToneA.y * 0.06, -0.05, 0.12);
+        float hdrRelax = clamp(0.08 - uToneA.z * 0.24, -0.22, 0.36);
+        float hdrToe = clamp(0.03 + uToneA.y * 0.06, -0.05, 0.14);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
-        float ySoft = softContrastCurve(ySrgb, clamp(0.20 - uToneA.z * 0.24, -0.16, 0.40), clamp(0.10 + uToneA.y * 0.08, -0.02, 0.20));
+        float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.24, -0.22, 0.36), clamp(uToneA.y * 0.08, -0.05, 0.18));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     }
     vec3 scaled = lin * (yOutLin / yLin);
@@ -1091,12 +1078,8 @@ vec3 applyAppleTone(vec3 c, float envLuma, bool hdrOn) {
     float mx = max(tmpSrgb.r, max(tmpSrgb.g, tmpSrgb.b));
     float mn = min(tmpSrgb.r, min(tmpSrgb.g, tmpSrgb.b));
     float sat = (mx - mn) / max(mx, 0.001);
-    float skinW = skinToneWeight(tmpSrgb);
-    float neonTame = 1.0 / (1.0 + max(0.0, sat - 0.74) * 0.40);
-    float skinOrangeGuard = 1.0 / (1.0 + max(0.0, sat - 0.52) * 0.35 * skinW);
-    float skyVivid = hdrOn ? (smoothstep(0.32, 0.78, ySrgb) * clamp(uEvPull * 0.04, 0.0, 0.06) * (1.0 - skinW)) : 0.0;
-    float baseCalm = (hdrOn ? mix(0.98 + skyVivid, 0.99, skinW) : mix(0.96, 0.99, skinW)) * (1.0 + uToneA.w * 0.30);
-    float satGain = clamp(baseCalm * neonTame * skinOrangeGuard, 0.40, 1.32);
+    float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.82) * 0.25);
+    float satGain = clamp((1.0 + uToneA.w * 0.30) * neonGuard, 0.40, 1.32);
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
     vec3 outSrgb = safeToSrgb(finalLin);
     float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));

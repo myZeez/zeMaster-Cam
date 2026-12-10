@@ -399,9 +399,7 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, videoHdrEnabled) }
                 val gpu = framePipeline as? DualZoomPipeline
                 val blend = pipeline
-                val needHlgSessionSwitch = camera.hlg10Active ||
-                    (videoHdrEnabled && camera.info?.sensorCaps?.supportsTenBitHlg == true && !camera.hlg10Refused &&
-                        preferredDualPair == VIDEO_MODE_MAIN_60 && !currentLens.front)
+                val needHlgSessionSwitch = camera.hlg10Active
                 if (needHlgSessionSwitch) {
                     updateModeUi()
                     restartCamera()
@@ -1245,8 +1243,9 @@ class MainActivity : AppCompatActivity() {
                         videoRecorder?.release()
                         videoRecorder = it
                     }
-                    val useHlg10Pipeline = mode == Mode.VIDEO && !currentLens.front &&
-                    videoHdrEnabled && info.sensorCaps.supportsTenBitHlg && singleMainPipeline && !camera.hlg10Refused
+                    // Always feed the OpenGL SDR pipeline Xiaomi/MediaTek's native calibrated Rec.709 ISP stream
+                    // (feeding 10-bit HLG10 into an 8-bit SurfaceTexture causes harsh contrast & color shifts).
+                    val useHlg10Pipeline = false
                 if (dual) {
                         dualStops = stops
                         telemetry.targetFps = info.videoFps

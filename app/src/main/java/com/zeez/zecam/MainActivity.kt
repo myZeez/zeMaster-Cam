@@ -426,9 +426,7 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, videoHdrEnabled) }
                 val gpu = framePipeline as? DualZoomPipeline
                 val blend = pipeline
-                val needHlgSessionSwitch = camera.hlg10Active ||
-                    (videoHdrEnabled && camera.isHlg10Supported && !camera.hlg10Refused &&
-                        preferredDualPair == VIDEO_MODE_MAIN_60 && !horizonLockEnabled && !currentLens.front)
+                val needHlgSessionSwitch = camera.hlg10Active
                 if (needHlgSessionSwitch) {
                     updateModeUi()
                     restartCamera()
@@ -1102,9 +1100,7 @@ class MainActivity : AppCompatActivity() {
                 binding.flashToggle.isSelected = camera.flashMode != CameraController.FlashMode.OFF
             }
         }
-        val nativeHlgActive = video && (camera.hlg10Active ||
-            (preferredDualPair == VIDEO_MODE_MAIN_60 && videoHdrEnabled && !horizonLockEnabled &&
-                !currentLens.front && camera.isHlg10Supported && !camera.hlg10Refused))
+        val nativeHlgActive = video && camera.hlg10Active
         binding.aiToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline && !nativeHlgActive)) View.VISIBLE else View.GONE
         binding.aiToggle.isSelected = aiEnhanceEnabled
         binding.toneToggle.visibility = if (video && !currentLens.front && profile.gpuVideoPipeline && !nativeHlgActive) View.VISIBLE else View.GONE
@@ -1191,15 +1187,11 @@ class MainActivity : AppCompatActivity() {
                 controlsPanel.setMaxExposure(if (mode == Mode.VIDEO) 1_000_000_000L / info.videoFps else null)
                 camera.applySettings(controlsPanel.settings)
 
-                // Back-camera video modes:
-                //  - Native 10-bit HLG10 (Hardware Sensor DOL-HDR): runs end-to-end from sensor ISP ->
-                //    SurfaceView (true 10-bit HDR display via SurfaceFlinger) + HEVC Main10 HLG10 MP4
-                //    (Instagram Reels/Stories & Gallery native HDR format) + Hardware EIS (OIS=OFF).
-                //  - Flagship Dual-Lens 30p (Xiaomi 15T Pro): dual physical streams 0.6x-10x + 400Hz Gyro EIS.
-                //  - Horizon Lock / SDR / mid-range fallback: 8-bit Rec.709 GPU pipeline or direct SDR.
-                val wantHlg10 = mode == Mode.VIDEO && !currentLens.front && videoHdrEnabled &&
-                    want60 && !wantHlock && info.hlg10Supported && !camera.hlg10Refused &&
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                // Note: MediaTek's public Camera2 HLG10 HAL on Xiaomi 15T Pro outputs SDR-gamma
+                // pixels mistagged as BT.2020 HLG (causing crushed black shadows, blown highlights,
+                // and neon blue in Gallery). Route 2K HDR60 through our calibrated Rec.709 GPU
+                // pipeline instead (100% consistent Preview = Gallery = Instagram, with live TONE tuning).
+                val wantHlg10 = false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     window.colorMode = if (wantHlg10) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
                 }

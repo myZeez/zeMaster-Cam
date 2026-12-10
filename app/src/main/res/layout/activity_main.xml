@@ -10,6 +10,14 @@
         android:layout_height="match_parent"
         android:layout_gravity="center" />
 
+    <!-- True 10-bit HLG10 HDR viewfinder (SurfaceFlinger direct hardware composition). -->
+    <com.zeez.zecam.ui.AutoFitSurfaceView
+        android:id="@+id/hdrViewFinder"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center"
+        android:visibility="gone" />
+
     <!-- Composition grid (3x3, 4x4, Golden Ratio) sized to match the exact viewfinder frame. -->
     <com.zeez.zecam.ui.GridOverlayView
         android:id="@+id/gridOverlay"

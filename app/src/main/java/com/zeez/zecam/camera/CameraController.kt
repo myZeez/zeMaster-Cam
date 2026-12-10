@@ -297,6 +297,9 @@ class CameraController(context: Context) {
     lateinit var info: Info
         private set
 
+    val isHlg10Supported: Boolean
+        get() = ::info.isInitialized && info.hlg10Supported
+
     /**
      * Picks the camera and its sizes; call before [open].
      *

@@ -2,6 +2,7 @@ package com.zeez.zecam
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Outline
@@ -20,6 +21,7 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.Surface
+import android.view.SurfaceHolder
 import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
@@ -94,6 +96,8 @@ class MainActivity : AppCompatActivity() {
     private var captureJob: Job? = null
     private var timerJob: Job? = null
     private var previewSurface: Surface? = null
+    private var hdrSurfaceWaiter: CompletableDeferred<Surface>? = null
+    private var hdrSurfaceValid = false
     private var videoRecorder: VideoRecorder? = null
     private val telemetry = VideoTelemetry()
     private lateinit var gyroStabilizer: GyroStabilizer
@@ -201,8 +205,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         // Keep composition grid aligned 1:1 with the viewfinder's exact captured aspect ratio.
-        binding.viewFinder.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-            if (v.width > 0 && v.height > 0 &&
+        val alignGrid = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            if (v.visibility == View.VISIBLE && v.width > 0 && v.height > 0 &&
                 (binding.gridOverlay.layoutParams.width != v.width || binding.gridOverlay.layoutParams.height != v.height)
             ) {
                 binding.gridOverlay.updateLayoutParams {
@@ -211,6 +215,29 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        binding.viewFinder.addOnLayoutChangeListener(alignGrid)
+        binding.hdrViewFinder.addOnLayoutChangeListener(alignGrid)
+        binding.hdrViewFinder.setOnTouchListener { _, ev -> binding.viewFinder.dispatchTouchEvent(ev) }
+        binding.hdrViewFinder.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(holder: SurfaceHolder) {
+                hdrSurfaceValid = true
+                hdrSurfaceWaiter?.complete(holder.surface)
+                hdrSurfaceWaiter = null
+            }
+
+            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                hdrSurfaceValid = holder.surface.isValid
+                if (hdrSurfaceValid) {
+                    hdrSurfaceWaiter?.complete(holder.surface)
+                    hdrSurfaceWaiter = null
+                }
+            }
+
+            override fun surfaceDestroyed(holder: SurfaceHolder) {
+                hdrSurfaceValid = false
+                hdrSurfaceWaiter = null
+            }
+        })
 
         val basePadding = (24 * resources.displayMetrics.density).toInt()
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
@@ -399,7 +426,9 @@ class MainActivity : AppCompatActivity() {
                 prefs.edit { putBoolean(PREF_VIDEO_HDR, videoHdrEnabled) }
                 val gpu = framePipeline as? DualZoomPipeline
                 val blend = pipeline
-                val needHlgSessionSwitch = camera.hlg10Active
+                val needHlgSessionSwitch = camera.hlg10Active ||
+                    (videoHdrEnabled && camera.isHlg10Supported && !camera.hlg10Refused &&
+                        preferredDualPair == VIDEO_MODE_MAIN_60 && !horizonLockEnabled && !currentLens.front)
                 if (needHlgSessionSwitch) {
                     updateModeUi()
                     restartCamera()
@@ -1007,6 +1036,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showTransitionCover() {
+        if (binding.hdrViewFinder.visibility == View.VISIBLE) return
         val finder = binding.viewFinder
         if (!finder.isAvailable || finder.width == 0) return
         val frame = finder.getBitmap(finder.width / 4, finder.height / 4) ?: return
@@ -1072,9 +1102,12 @@ class MainActivity : AppCompatActivity() {
                 binding.flashToggle.isSelected = camera.flashMode != CameraController.FlashMode.OFF
             }
         }
-        binding.aiToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
+        val nativeHlgActive = video && (camera.hlg10Active ||
+            (preferredDualPair == VIDEO_MODE_MAIN_60 && videoHdrEnabled && !horizonLockEnabled &&
+                !currentLens.front && camera.isHlg10Supported && !camera.hlg10Refused))
+        binding.aiToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline && !nativeHlgActive)) View.VISIBLE else View.GONE
         binding.aiToggle.isSelected = aiEnhanceEnabled
-        binding.toneToggle.visibility = if (video && !currentLens.front && profile.gpuVideoPipeline) View.VISIBLE else View.GONE
+        binding.toneToggle.visibility = if (video && !currentLens.front && profile.gpuVideoPipeline && !nativeHlgActive) View.VISIBLE else View.GONE
         binding.toneToggle.isSelected = !toneTuning.isDefault || tonePanel.isOpen
         binding.hdrToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
         binding.hdrToggle.isSelected = if (video) videoHdrEnabled else processing != Processing.NONE
@@ -1087,6 +1120,7 @@ class MainActivity : AppCompatActivity() {
         binding.fpsToggle.setText(
             when (preferredDualPair) {
                 VIDEO_MODE_MAIN_60 -> when {
+                    is2k60 && nativeHlgActive -> R.string.video_2k_60_hlg10
                     is2k60 && videoHdrEnabled -> R.string.video_2k_60_hdr
                     is2k60 -> R.string.video_2k_60_sdr
                     videoHdrEnabled -> R.string.video_60_hdr
@@ -1158,12 +1192,17 @@ class MainActivity : AppCompatActivity() {
                 camera.applySettings(controlsPanel.settings)
 
                 // Back-camera video modes:
-                //  - TextureView is an 8-bit SDR surface (feeding 10-bit HLG10 directly into
-                //    TextureView causes severe over-contrast), so 2K HDR60 uses our proven 2K60
-                //    GPU pipeline with zero-hue-shift Apple natural tone mapping + Hardware EIS.
+                //  - Native 10-bit HLG10 (Hardware Sensor DOL-HDR): runs end-to-end from sensor ISP ->
+                //    SurfaceView (true 10-bit HDR display via SurfaceFlinger) + HEVC Main10 HLG10 MP4
+                //    (Instagram Reels/Stories & Gallery native HDR format) + Hardware EIS (OIS=OFF).
                 //  - Flagship Dual-Lens 30p (Xiaomi 15T Pro): dual physical streams 0.6x-10x + 400Hz Gyro EIS.
-                //  - Lightweight fallback (Redmi Note 14 Pro 5G): direct Camera2 SDR or 5-tap GPU HDR/HLOCK.
-                val wantHlg10 = false
+                //  - Horizon Lock / SDR / mid-range fallback: 8-bit Rec.709 GPU pipeline or direct SDR.
+                val wantHlg10 = mode == Mode.VIDEO && !currentLens.front && videoHdrEnabled &&
+                    want60 && !wantHlock && info.hlg10Supported && !camera.hlg10Refused &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    window.colorMode = if (wantHlg10) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
+                }
                 val stops = if (info.zoomRange != null) lensStops() else emptyList()
                 val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && !wantSingleMain && !info.vendorVideo &&
@@ -1223,16 +1262,39 @@ class MainActivity : AppCompatActivity() {
                     usePhotoFilterGl -> uprightPreview
                     else -> previewSize
                 }
-                binding.viewFinder.setAspectRatio(uprightPreview.width, uprightPreview.height)
-                val texture = binding.viewFinder.surfaceTexture ?: return@launch
-                previewBufferSize = bufferSize
-                texture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
-                val surface = Surface(texture).also { previewSurface = it }
+                val surface = if (wantHlg10) {
+                    binding.hdrViewFinder.setAspectRatio(uprightPreview.width, uprightPreview.height)
+                    binding.hdrViewFinder.holder.setFixedSize(previewSize.width, previewSize.height)
+                    val waiter = if (!hdrSurfaceValid || !binding.hdrViewFinder.holder.surface.isValid) {
+                        CompletableDeferred<Surface>().also { hdrSurfaceWaiter = it }
+                    } else {
+                        null
+                    }
+                    binding.hdrViewFinder.visibility = View.VISIBLE
+                    binding.viewFinder.visibility = View.INVISIBLE
+                    previewBufferSize = previewSize
+                    if (waiter != null) {
+                        withTimeoutOrNull(1500L) { waiter.await() }
+                            ?: binding.hdrViewFinder.holder.surface
+                    } else {
+                        binding.hdrViewFinder.holder.surface
+                    }
+                } else {
+                    binding.hdrViewFinder.visibility = View.GONE
+                    binding.viewFinder.visibility = View.VISIBLE
+                    binding.viewFinder.setAspectRatio(uprightPreview.width, uprightPreview.height)
+                    val texture = binding.viewFinder.surfaceTexture ?: return@launch
+                    previewBufferSize = bufferSize
+                    texture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
+                    Surface(texture).also { previewSurface = it }
+                }
 
                 camera.open()
-                // setAspectRatio's relayout has resized the buffer to the view by now. A size the
-                // HAL doesn't expect gets rounded (here to 4:3), which the vendor camera aborts on.
-                texture.setDefaultBufferSize(bufferSize.width, bufferSize.height)
+                if (!wantHlg10) {
+                    // setAspectRatio's relayout has resized the buffer to the view by now. A size the
+                    // HAL doesn't expect gets rounded (here to 4:3), which the vendor camera aborts on.
+                    binding.viewFinder.surfaceTexture?.setDefaultBufferSize(bufferSize.width, bufferSize.height)
+                }
                 if (mode == Mode.VIDEO) {
                     val portraitAspect = uprightPreview.width.toFloat() / uprightPreview.height.coerceAtLeast(1).toFloat()
                     gyroStabilizer.setOpticalIntrinsics(camera.opticalFocalV1x, portraitAspect)
@@ -1341,6 +1403,10 @@ class MainActivity : AppCompatActivity() {
                             else -> "OFF"
                         }
                         camera.startVideoSession(surface, recorder.surface, useHlg10 = wantHlg10)
+                        if (wantHlg10) {
+                            updateModeUi()
+                            binding.hdrViewFinder.postDelayed({ hideTransitionCover() }, 120L)
+                        }
                     }
                 } else {
                     val filterGl = PhotoFilterPipeline(previewSize)

@@ -346,10 +346,6 @@ class MainActivity : AppCompatActivity() {
             tonePanel.dismiss()
             updateModeUi()
         }
-        lifecycleScope.launch(Dispatchers.Default) {
-            PhotoFilterLut.warmPack(photoFilter.pack ?: PhotoFilter.Pack.CUSTOM)
-            if (aiEnhanceEnabled) NpuPhotoEnhancer.warmUp(applicationContext)
-        }
         camera.videoHdrEnabled = videoHdrEnabled
         camera.aiEnhanceEnabled = aiEnhanceEnabled
         camera.videoStabilizationEnabled = prefs.getBoolean(PREF_EIS, true)
@@ -472,9 +468,7 @@ class MainActivity : AppCompatActivity() {
         binding.eisToggle.setOnClickListener {
             if (isBusy()) return@setOnClickListener
             val swGyroMode = mode == Mode.VIDEO && !currentLens.front && !horizonLockEnabled &&
-                framePipeline is DualZoomPipeline &&
-                ((profile.dualZoomVideo && preferredDualPair != VIDEO_MODE_MAIN_60) ||
-                    currentLens.cameraId in profile.noHwEisCameraIds)
+                (framePipeline is DualZoomPipeline || framePipeline is LensBlendPipeline)
             if (swGyroMode) {
                 camera.videoStabilizationEnabled = !camera.videoStabilizationEnabled
                 prefs.edit { putBoolean(PREF_EIS, camera.videoStabilizationEnabled) }
@@ -546,8 +540,69 @@ class MainActivity : AppCompatActivity() {
             waypoint = ::zoomWaypoint,
         )
 
+        handleLaunchIntent(intent, fromCreate = true)
+        if (mode == Mode.PHOTO) {
+            lifecycleScope.launch(Dispatchers.Default) {
+                PhotoFilterLut.warmPack(photoFilter.pack ?: PhotoFilter.Pack.CUSTOM)
+                if (aiEnhanceEnabled) NpuPhotoEnhancer.warmUp(applicationContext)
+            }
+        }
         updateModeUi()
         if (!hasPermissions()) permissionLauncher.launch(requiredPermissions)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleLaunchIntent(intent, fromCreate = false)
+    }
+
+    private fun handleLaunchIntent(launchIntent: Intent?, fromCreate: Boolean) {
+        if (launchIntent == null) return
+        val action = launchIntent.action
+        val wantVideo = action == MediaStore.INTENT_ACTION_VIDEO_CAMERA ||
+            action == MediaStore.ACTION_VIDEO_CAPTURE ||
+            launchIntent.getStringExtra("zecam_mode") == "video"
+        val forcedPair = launchIntent.getIntExtra("zecam_dual_pair", -1)
+        if (forcedPair in 0..VIDEO_MODE_MAIN_60) {
+            preferredDualPair = forcedPair
+            getPreferences(MODE_PRIVATE).edit { putInt(PREF_DUAL_PAIR, preferredDualPair) }
+            if (preferredDualPair == VIDEO_MODE_MAIN_60 && !videoHdrEnabled) {
+                videoHdrEnabled = true
+                camera.videoHdrEnabled = true
+                getPreferences(MODE_PRIVATE).edit { putBoolean(PREF_VIDEO_HDR, true) }
+            }
+        }
+        if (wantVideo && mode != Mode.VIDEO) {
+            if (fromCreate) {
+                mode = Mode.VIDEO
+            } else {
+                switchMode(Mode.VIDEO)
+            }
+        } else if (!fromCreate && forcedPair >= 0 && cameraStarted) {
+            updateModeUi()
+            restartCamera(200L)
+        }
+        val autoRecSec = launchIntent.getIntExtra("zecam_auto_record_sec", 0)
+        if (autoRecSec in 1..30) {
+            launchIntent.removeExtra("zecam_auto_record_sec")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+            }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            lifecycleScope.launch {
+                var tries = 0
+                while (tries++ < 40 && !(cameraStarted && !awaitingFirstFrame && mode == Mode.VIDEO && binding.shutterButton.isEnabled)) {
+                    delay(100)
+                }
+                if (mode == Mode.VIDEO && videoRecorder?.isRecording != true && cameraStarted) {
+                    toggleRecording()
+                    delay(autoRecSec * 1000L)
+                    if (videoRecorder?.isRecording == true) stopRecording()
+                }
+            }
+        }
     }
 
     override fun onResume() {
@@ -835,6 +890,12 @@ class MainActivity : AppCompatActivity() {
         mode = target
         if (mode == Mode.VIDEO && !isGranted(Manifest.permission.RECORD_AUDIO)) {
             audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+        if (mode == Mode.PHOTO) {
+            lifecycleScope.launch(Dispatchers.Default) {
+                PhotoFilterLut.warmPack(photoFilter.pack ?: PhotoFilter.Pack.CUSTOM)
+                if (aiEnhanceEnabled) NpuPhotoEnhancer.warmUp(applicationContext)
+            }
         }
         updateModeUi()
         // MediaTek dual-physical-stream devices (e.g. Xiaomi 15T Pro) need a brief rest after
@@ -1157,7 +1218,7 @@ class MainActivity : AppCompatActivity() {
                 val wantLiteGpu = profile.lightweightGpuOnly && profile.gpuVideoPipeline &&
                     mode == Mode.VIDEO && !currentLens.front &&
                     (videoHdrEnabled || wantHlock || wantSwGyroForNoHwEis)
-                if (wantHlock && !currentLens.front && currentLens.key != "main") {
+                if ((wantHlock || want60) && !currentLens.front && currentLens.key != "main") {
                     camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
                 }
                 val wantMainDefault60 = profile.mainVideoTargetFps >= CameraController.HIGH_VIDEO_FPS &&
@@ -1169,9 +1230,13 @@ class MainActivity : AppCompatActivity() {
                     profile.gpuVideoPipeline && mode == Mode.VIDEO && !currentLens.front && !want60
                 val wantSingleMain = want60 || wantLiteGpu || (wantHlock && !wantBlend30)
                 val reqFps = if (want60 || wantMainDefault60) CameraController.HIGH_VIDEO_FPS else CameraController.DEFAULT_VIDEO_FPS
-                // Xiaomi stock camera rule: HDR 60p and Horizon Lock use MediaTek Hardware
-                // PREVIEW_STABILIZATION with LENS_OPTICAL_STABILIZATION_MODE=OFF so the ISP runs
-                // native 1000 Hz OIS+EIS hardware fusion without OIS fighting EIS.
+                val willUseGpuVideo = mode == Mode.VIDEO && !currentLens.front && profile.gpuVideoPipeline &&
+                    (wantSingleMain || wantBlend30 || (profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused))
+                // On Xiaomi/MediaTek public Camera2 (SESSION_REGULAR), Hardware PREVIEW_STABILIZATION
+                // is disabled by MiCameraCustomize (.EIS=0, factor=100) for non-whitelisted apps.
+                // Bypass dead HAL EIS whenever our GPU video pipeline runs so our critically-damped
+                // 400 Hz 3D Quaternion + Per-Scanline Homography GyroStabilizer stabilizes 2K60 HDR,
+                // 30p Dual-Lens, and 360-deg Horizon Lock with Hall-locked OIS=OFF (1:1 IMU sync).
                 val info = camera.select(
                     currentLens,
                     lensMode(),
@@ -1179,7 +1244,8 @@ class MainActivity : AppCompatActivity() {
                     reqFps,
                     if (wantHlock) 1f else currentZoom,
                     allowVendorVideo = !want60,
-                    preferPreviewEis = wantSingleMain || wantBlend30 || (mode == Mode.VIDEO && !profile.dualZoomVideo),
+                    preferPreviewEis = !willUseGpuVideo && mode == Mode.VIDEO && !profile.dualZoomVideo,
+                    disableHwEis = willUseGpuVideo,
                 )
                 updateModeUi()
                 controlsPanel.bind(camera.capabilities)
@@ -1353,7 +1419,7 @@ class MainActivity : AppCompatActivity() {
                         triedHlg10 = useHlg10Pipeline
                         framePipeline = zoomer
                         camera.updateSoftwareGyroEis(
-                            active = wantSwGyroForNoHwEis && !hlockActive && gyroStabilizer.isAvailable,
+                            active = (camera.videoStabilizationEnabled || hlockActive) && gyroStabilizer.isAvailable,
                             resubmit = false,
                         )
                         applyStabilizerMode()
@@ -1377,6 +1443,10 @@ class MainActivity : AppCompatActivity() {
                             pipeline = it
                             framePipeline = it
                         }
+                        camera.updateSoftwareGyroEis(
+                            active = (camera.videoStabilizationEnabled || hlockActive) && gyroStabilizer.isAvailable,
+                            resubmit = false,
+                        )
                         applyStabilizerMode()
                         blend.start(surface, bufferSize)
                         blend.setHdrNrEnabled(videoHdrEnabled)
@@ -1481,23 +1551,14 @@ class MainActivity : AppCompatActivity() {
             telemetry.eisTag = if (cameraStarted && camera.info.stabilization.electronic) "HW" else "OFF"
             return
         }
-        val is60 = supportsVideo60Hdr() && preferredDualPair == VIDEO_MODE_MAIN_60
         val hlock = profile.horizonLockSupported && horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
         val eisOn = camera.videoStabilizationEnabled
-        val noHwEis = currentLens.cameraId in profile.noHwEisCameraIds
-        val hwEis = !noHwEis && cameraStarted && camera.info.stabilization.electronic &&
-            (is60 || hlock || !profile.dualZoomVideo)
         when {
             hlock -> {
-                // Horizon Lock runs on single-stream 1x with Hardware EIS (OIS=OFF in HAL); GyroStabilizer adds pure 360-deg roll lock.
-                camera.updateSoftwareGyroEis(false)
+                // Full 3-axis Swing-Twist Horizon Lock (400 Hz Pitch+Yaw + 360-deg Gravity Roll) with OIS=OFF.
+                camera.updateSoftwareGyroEis(true)
                 gyroStabilizer.setMode(GyroStabilizer.Mode.HORIZON_LOCK_ONLY)
-                telemetry.eisTag = if (hwEis) "HLOCK+HW" else "HLOCK"
-            }
-            hwEis -> {
-                camera.updateSoftwareGyroEis(false)
-                gyroStabilizer.setMode(GyroStabilizer.Mode.OFF)
-                telemetry.eisTag = "HW"
+                telemetry.eisTag = "HLOCK+GYRO"
             }
             eisOn && gyroStabilizer.isAvailable -> {
                 camera.updateSoftwareGyroEis(true)

@@ -89,8 +89,10 @@ internal class CameraInput(private val streamSize: Size, sensorOrientation: Int)
     lateinit var surface: Surface
         private set
 
-    /** Last frame's buffer timestamp, and how many frames have arrived. */
+    /** Last frame's buffer timestamp, whether the last latch advanced to a new buffer, and frame count. */
     var timestamp = 0L
+        private set
+    var frameAdvanced = false
         private set
     var frames = 0L
         private set
@@ -110,15 +112,19 @@ internal class CameraInput(private val streamSize: Size, sensorOrientation: Int)
 
     /** Latches the newest frame without copying to an intermediate full-res FBO (zero-copy OES path). */
     fun latchOnly() {
+        val prevTs = timestamp
         texture.updateTexImage()
         texture.getTransformMatrix(matrix)
-        timestamp = texture.timestamp
-        frames++
+        val newTs = texture.timestamp
+        frameAdvanced = (frames == 0L || newTs != prevTs)
+        timestamp = newTs
+        if (frameAdvanced) frames++
     }
 
-    /** Latches the newest frame and copies it upright. */
+    /** Latches the newest frame and copies it upright when a new camera buffer arrived. */
     fun update(copy: OesCopyProgram) {
         latchOnly()
+        if (!frameAdvanced) return
         upright.bind()
         GLES30.glViewport(0, 0, uprightSize.width, uprightSize.height)
         copy.draw(oes, matrix)

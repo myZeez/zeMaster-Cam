@@ -52,6 +52,7 @@ class VideoTelemetry {
     private var writer: BufferedWriter? = null
     private var recordStartMs = 0L
     private var lastFrameMs = 0L
+    private val csvRow = StringBuilder(192)
 
     private val bgPaint = Paint().apply {
         color = Color.argb(150, 0, 0, 0)
@@ -92,20 +93,59 @@ class VideoTelemetry {
         val t = now - recordStartMs
         val shutterMs = exposureNs / 1_000_000f
         runCatching {
-            bw.write(
-                String.format(
-                    Locale.US,
-                    "%d,%d,%d,%s,%.2f,%s,%d,%.2f,%.2f,%d,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%.2f,%.2f,%.3f,%.3f,%d,%d,%d,%d,%d\n",
-                    t, dt, targetFps, eisTag, zoom, activeLens, iso, shutterMs, evPull, kelvin,
-                    rGain, gGain, bGain,
-                    lumaMeanPct, p05Pct, p95Pct, clipPct, crushPct,
-                    shadowLift, hiCompress, faceCount,
-                    if (vhdrRequested) 1 else 0, vhdrResult,
-                    if (ainrRequested) 1 else 0,
-                    if (gpuHdrNr) 1 else 0,
-                ),
-            )
+            val sb = csvRow
+            sb.setLength(0)
+            sb.append(t).append(',').append(dt).append(',').append(targetFps).append(',')
+                .append(eisTag).append(',')
+            appendFixed2(sb, zoom).append(',').append(activeLens).append(',')
+                .append(iso).append(',')
+            appendFixed2(sb, shutterMs).append(',')
+            appendFixed2(sb, evPull).append(',').append(kelvin).append(',')
+            appendFixed3(sb, rGain).append(',')
+            appendFixed3(sb, gGain).append(',')
+            appendFixed3(sb, bGain).append(',')
+            appendFixed1(sb, lumaMeanPct).append(',')
+            appendFixed1(sb, p05Pct).append(',')
+            appendFixed1(sb, p95Pct).append(',')
+            appendFixed2(sb, clipPct).append(',')
+            appendFixed2(sb, crushPct).append(',')
+            appendFixed3(sb, shadowLift).append(',')
+            appendFixed3(sb, hiCompress).append(',')
+                .append(faceCount).append(',')
+                .append(if (vhdrRequested) 1 else 0).append(',')
+                .append(vhdrResult).append(',')
+                .append(if (ainrRequested) 1 else 0).append(',')
+                .append(if (gpuHdrNr) 1 else 0).append('\n')
+            bw.write(sb.toString())
         }
+    }
+
+    private fun appendFixed1(sb: StringBuilder, v: Float): StringBuilder {
+        val scaled = kotlin.math.round(v * 10f).toInt()
+        if (scaled < 0) sb.append('-')
+        val a = kotlin.math.abs(scaled)
+        return sb.append(a / 10).append('.').append(a % 10)
+    }
+
+    private fun appendFixed2(sb: StringBuilder, v: Float): StringBuilder {
+        val scaled = kotlin.math.round(v * 100f).toInt()
+        if (scaled < 0) sb.append('-')
+        val a = kotlin.math.abs(scaled)
+        sb.append(a / 100).append('.')
+        val rem = a % 100
+        if (rem < 10) sb.append('0')
+        return sb.append(rem)
+    }
+
+    private fun appendFixed3(sb: StringBuilder, v: Float): StringBuilder {
+        val scaled = kotlin.math.round(v * 1000f).toInt()
+        if (scaled < 0) sb.append('-')
+        val a = kotlin.math.abs(scaled)
+        sb.append(a / 1000).append('.')
+        val rem = a % 1000
+        if (rem < 100) sb.append('0')
+        if (rem < 10) sb.append('0')
+        return sb.append(rem)
     }
 
     @Synchronized

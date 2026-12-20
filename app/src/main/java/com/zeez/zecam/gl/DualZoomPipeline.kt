@@ -906,7 +906,7 @@ class DualZoomPipeline(
                     (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)
                 if (!hlg10Input && fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)) {
                     updateToneFromExposureMeta()
-                    if (usePost && !forceFastTnr) {
+                    if (usePost) {
                         meterHighlightsAsyncOes()
                     }
                 }

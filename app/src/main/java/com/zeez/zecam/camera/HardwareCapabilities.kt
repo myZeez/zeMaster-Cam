@@ -2,6 +2,7 @@ package com.zeez.zecam.camera
 
 import android.app.ActivityManager
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.params.DynamicRangeProfiles
@@ -109,12 +110,28 @@ object HardwareCapabilities {
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
         val hasStd60 = fpsRanges.any { it.upper >= 60 && it.lower >= 60 }
+        // Probe standard Camera2 StreamConfigurationMap minFrameDuration (<= 17.5ms) so Snapdragon,
+        // Tensor, and Exynos devices advertise their real 720p/1080p/2K/4K 60fps width universally.
+        val stdMapMax60W = if (hasStd60) {
+            runCatching {
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                map?.getOutputSizes(SurfaceTexture::class.java)
+                    ?.filter { sz ->
+                        sz.width >= 1280 &&
+                            sz.width * 9 <= sz.height * 17 &&
+                            map.getOutputMinFrameDuration(SurfaceTexture::class.java, sz) in 1L..17_500_000L
+                    }
+                    ?.maxOfOrNull { it.width } ?: 0
+            }.getOrDefault(0)
+        } else {
+            0
+        }
         val hfpsMaxW = parseMax60Width(chars, VENDOR_AVAILABLE_HFPS_MAX_RES)
         val hfpsEisMaxW = parseMax60Width(chars, VENDOR_AVAILABLE_HFPS_EIS_MAX_RES)
-        val max60W = maxOf(hfpsMaxW, if (hasStd60) 1920 else 0)
+        val max60W = maxOf(hfpsMaxW, stdMapMax60W, if (hasStd60) 1280 else 0)
         val max60EisW = when {
             hfpsEisMaxW > 0 -> hfpsEisMaxW
-            hasStd60 && previewStab -> 1920
+            hasStd60 && previewStab -> maxOf(stdMapMax60W, 1920)
             else -> 0
         }
 
@@ -133,15 +150,17 @@ object HardwareCapabilities {
     private fun classifySoc(soc: String, hw: String, ramGb: Float, cores: Int): SocTier {
         val id = "$soc $hw".uppercase()
         val flagshipHints = listOf(
-            "MT6991", "MT6989", "MT6985", "MT6983", // Dimensity 9400+, 9400, 9300, 9200, 9000
-            "SM8750", "SM8650", "SM8550", "SM8475", // Snapdragon 8 Elite, 8 Gen 3, 8 Gen 2, 8+ Gen 1
-            "TENSOR G4", "TENSOR G3", "S5E9945", "EXYNOS 2400",
+            "MT6993", "MT6991", "MT6989", "MT6985", "MT6983", // Dimensity 9500, 9400+, 9400, 9300, 9200, 9000
+            "SM8850", "SM8750", "SM8650", "SM8550", "SM8475", // Snapdragon 8 Elite 2, 8 Elite, 8 Gen 3, 8 Gen 2, 8+ Gen 1
+            "TENSOR G5", "TENSOR G4", "TENSOR G3",
+            "S5E9955", "EXYNOS 2500", "S5E9945", "EXYNOS 2400",
         )
         if (flagshipHints.any { it in id }) return SocTier.FLAGSHIP
 
         val midrangeHints = listOf(
-            "MT6878", "MT6897", "MT6895", "MT6886", "MT6877", // Dimensity 7300, 8300, 8100, 7200, 7050
-            "SM7675", "SM7550", "SM7475", "SM7450", // Snapdragon 7+ Gen 3, 7 Gen 3, 7s Gen 2
+            "MT6899", "MT6897", "MT6895", "MT6886", "MT6878", "MT6877", // Dimensity 8400, 8300, 8100, 7300, 7200, 7050
+            "SM7750", "SM7675", "SM7550", "SM7475", "SM7450", // Snapdragon 7 Gen 4, 7+ Gen 3, 7 Gen 3, 7s Gen 2
+            "S5E8845", "EXYNOS 1480", "EXYNOS 1580",
         )
         if (midrangeHints.any { it in id }) return SocTier.MIDRANGE
 

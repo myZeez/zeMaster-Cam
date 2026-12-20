@@ -677,6 +677,32 @@ class MainActivity : AppCompatActivity() {
                 camera.universalHighFpsMaxWidth >= 1280 &&
                 !camera.hfpsRefused)
 
+    /**
+     * Hardware-adaptive GPU tier for UNIVERSAL devices:
+     *  - FLAGSHIP SoCs (Snapdragon 8 Gen 2/3/Elite, Dimensity 9200-9500, Tensor G3-G5, Exynos 2400/2500):
+     *    full 60Hz viewfinder, full 2K60/1080p60 GPU HDR, and dual-stream probing.
+     *  - MIDRANGE / ENTRY SoCs: lightweight direct Camera2 SDR + on-demand single-pass GPU HDR/HLOCK
+     *    with 30Hz viewfinder during 60fps encode.
+     */
+    private fun effectiveLightweightGpu(): Boolean =
+        if (profile.id == DeviceProfile.Id.UNIVERSAL) {
+            camera.hardwareSystem.tier != com.zeez.zecam.camera.HardwareCapabilities.SocTier.FLAGSHIP
+        } else {
+            profile.lightweightGpuOnly
+        }
+
+    /**
+     * Enables simultaneous dual physical streams (0.6x+1x / 1x+5x) on Xiaomi 15T Pro AND on any
+     * UNIVERSAL flagship Android phone with logical multi-camera (auto-falls back via [dualRefused]
+     * if that vendor HAL disallows concurrent physical outputs).
+     */
+    private fun effectiveDualZoomVideo(): Boolean =
+        profile.dualZoomVideo ||
+            (profile.id == DeviceProfile.Id.UNIVERSAL &&
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                camera.hardwareSystem.tier == com.zeez.zecam.camera.HardwareCapabilities.SocTier.FLAGSHIP &&
+                camera.ultraWidePhysicalId != null)
+
     private fun isBusy() = videoRecorder?.isRecording == true || captureJob?.isActive == true
 
     /**
@@ -1204,9 +1230,10 @@ class MainActivity : AppCompatActivity() {
         binding.hdrToggle.setText(if (video) R.string.hdr else processing.label)
 
         val can60Hdr = supportsVideo60Hdr()
+        val dualCapable = effectiveDualZoomVideo()
         binding.fpsToggle.visibility =
-            if (video && !currentLens.front && (profile.dualZoomVideo || can60Hdr)) View.VISIBLE else View.GONE
-        val isDual60 = profile.dualZoomVideo && !horizonLockEnabled && !dualRefused &&
+            if (video && !currentLens.front && (dualCapable || can60Hdr)) View.VISIBLE else View.GONE
+        val isDual60 = dualCapable && !horizonLockEnabled && !dualRefused &&
             camera.ultraWide60FpsSupported && !camera.hfpsRefused
         val is2k60 = !isDual60 && camera.effectiveHighFpsMaxWidth() >= 2560 && !camera.hfpsRefused
         binding.fpsToggle.setText(
@@ -1273,20 +1300,22 @@ class MainActivity : AppCompatActivity() {
         cameraJob = lifecycleScope.launch {
             var triedHlg10 = false
             try {
+                val liteGpu = effectiveLightweightGpu()
+                val dualCapable = effectiveDualZoomVideo()
                 val want60 = supportsVideo60Hdr() && mode == Mode.VIDEO && !currentLens.front &&
                     preferredDualPair == VIDEO_MODE_MAIN_60
                 val wantHlock = profile.horizonLockSupported && mode == Mode.VIDEO && !currentLens.front &&
                     horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
                 val wantSwGyroForNoHwEis = mode == Mode.VIDEO && !currentLens.front &&
                     currentLens.cameraId in profile.noHwEisCameraIds && camera.videoStabilizationEnabled
-                val wantLiteGpu = profile.lightweightGpuOnly && profile.gpuVideoPipeline &&
+                val wantLiteGpu = liteGpu && profile.gpuVideoPipeline &&
                     mode == Mode.VIDEO && !currentLens.front &&
                     (videoHdrEnabled || wantHlock || wantSwGyroForNoHwEis)
                 val allowUwIn60 = want60 && !wantHlock && camera.ultraWide60FpsSupported && !camera.hfpsRefused
-                // Simultaneous Dual Physical Stream (0.6x UW + 1x Main) at 60fps!
+                // Simultaneous Dual Physical Stream (0.6x UW + 1x Main) at 60fps on flagship devices!
                 // Both sensors stream together at 1080p60 so OpenCV phaseCorrelate continuously
-                // centers 0.6x onto 1x with calibrated scale & color match and smooth 0.80x..0.90x blend.
-                val wantDual60 = allowUwIn60 && profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused
+                // centers 0.6x onto 1x with calibrated scale & color match and smooth 0.78x..0.96x blend.
+                val wantDual60 = allowUwIn60 && dualCapable && DUAL_ZOOM_ENABLED && !dualRefused
                 if ((wantHlock || (want60 && !allowUwIn60)) && !currentLens.front && currentLens.key != "main") {
                     camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
                 } else if (allowUwIn60 && !currentLens.front && currentLens.zoomFactor > 1.05f) {
@@ -1295,20 +1324,17 @@ class MainActivity : AppCompatActivity() {
                 }
                 val wantMainDefault60 = profile.mainVideoTargetFps >= CameraController.HIGH_VIDEO_FPS &&
                     mode == Mode.VIDEO && !currentLens.front && currentLens.key == "main"
-                // 30fps multi-lens video uses LensBlendPipeline (Hardware PREVIEW_STABILIZATION +
-                // optical-center alignment + smooth crossfade + Smart HDR + Horizon Lock), while
-                // 60fps / lightweight profiles use DualZoomPipeline.
-                val wantBlend30 = !profile.dualZoomVideo && !profile.lightweightGpuOnly &&
+                // 30fps multi-lens video uses LensBlendPipeline when dual-physical is disabled on flagship,
+                // while 60fps / lightweight profiles use DualZoomPipeline.
+                val wantBlend30 = !dualCapable && !liteGpu &&
                     profile.gpuVideoPipeline && mode == Mode.VIDEO && !currentLens.front && !want60
                 val wantSingleMain = (want60 && !wantDual60) || wantLiteGpu || (wantHlock && !wantBlend30)
                 val reqFps = if (want60 || wantMainDefault60) CameraController.HIGH_VIDEO_FPS else CameraController.DEFAULT_VIDEO_FPS
                 val willUseGpuVideo = mode == Mode.VIDEO && !currentLens.front && profile.gpuVideoPipeline &&
-                    (wantSingleMain || wantDual60 || wantBlend30 || (profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused))
-                // On Xiaomi/MediaTek public Camera2 (SESSION_REGULAR), Hardware PREVIEW_STABILIZATION
-                // is disabled by MiCameraCustomize (.EIS=0, factor=100) for non-whitelisted apps.
-                // Bypass dead HAL EIS whenever our GPU video pipeline runs so our critically-damped
-                // 400 Hz 3D Quaternion + Per-Scanline Homography GyroStabilizer stabilizes 60p HDR,
-                // 30p Dual-Lens, and 360-deg Horizon Lock with Hall-locked OIS=OFF (1:1 IMU sync).
+                    (wantSingleMain || wantDual60 || wantBlend30 || (dualCapable && DUAL_ZOOM_ENABLED && !dualRefused))
+                // Bypass HAL EIS whenever our GPU video pipeline + gyroscope is available so our
+                // critically-damped 3D Quaternion + Per-Scanline Homography GyroStabilizer runs with
+                // OIS=OFF (1:1 IMU sync). Budget universal phones without a gyro keep native HW EIS/OIS.
                 val info = camera.select(
                     currentLens,
                     lensMode(),
@@ -1316,8 +1342,8 @@ class MainActivity : AppCompatActivity() {
                     reqFps,
                     if (wantHlock) 1f else currentZoom,
                     allowVendorVideo = !want60,
-                    preferPreviewEis = !willUseGpuVideo && mode == Mode.VIDEO && !profile.dualZoomVideo,
-                    disableHwEis = willUseGpuVideo,
+                    preferPreviewEis = !willUseGpuVideo && mode == Mode.VIDEO && !dualCapable,
+                    disableHwEis = willUseGpuVideo && gyroStabilizer.isAvailable,
                     maxVideoWidthOverride = if (wantDual60) CameraController.VIDEO_MAX_WIDTH else null,
                 )
                 updateModeUi()
@@ -1337,7 +1363,7 @@ class MainActivity : AppCompatActivity() {
                 val allStops = if (info.zoomRange != null) lensStops() else emptyList()
                 // In 60fps dual mode, stream only [0.6x UW, 1x Main] (both support native 60fps).
                 val stops = if (wantDual60) allStops.take(2) else allStops
-                val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && !wantHlg10 && mode == Mode.VIDEO &&
+                val dual = dualCapable && DUAL_ZOOM_ENABLED && !dualRefused && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && !wantSingleMain && !info.vendorVideo &&
                     (wantDual60 || info.videoFps == CameraController.DEFAULT_VIDEO_FPS) && stops.size >= 2
                 if (!dual) dualStops = emptyList()
@@ -1384,14 +1410,14 @@ class MainActivity : AppCompatActivity() {
                 // Use GPU pipeline for dual-lens or on-demand single-stream HDR/HLOCK/Gyro-EIS;
                 // native 10-bit HLG10 runs direct Camera2 -> HEVC Main10 for true 10-bit fidelity.
                 val usePipeline = mode == Mode.VIDEO && !wantHlg10 && !currentLens.front && !info.vendorVideo &&
-                    info.zoomRange != null && (dual || singleMainPipeline || (!profile.lightweightGpuOnly && profile.gpuVideoPipeline))
+                    info.zoomRange != null && (dual || singleMainPipeline || (!liteGpu && profile.gpuVideoPipeline))
                 val usePhotoFilterGl = mode == Mode.PHOTO
                 // Sensor sizes are landscape; the UI is locked to portrait. The camera rotates its
                 // own buffers for the preview, the pipeline draws an upright (portrait) one.
-                // On 2-core mid-range GPUs (lightweightGpuOnly), cap viewfinder buffer at 540x960
+                // On 2-core mid-range GPUs (liteGpu), cap viewfinder buffer at 540x960
                 // for 1080p streams (4x fewer shaded preview pixels) and full 720x1280 for 720p60.
                 val bufferSize = when {
-                    usePipeline && profile.lightweightGpuOnly && previewSize.height > 720 ->
+                    usePipeline && liteGpu && previewSize.height > 720 ->
                         android.util.Size((previewSize.height / 2).coerceAtLeast(360), (previewSize.width / 2).coerceAtLeast(640))
                     usePipeline -> android.util.Size(previewSize.height, previewSize.width)
                     usePhotoFilterGl -> uprightPreview
@@ -1489,7 +1515,7 @@ class MainActivity : AppCompatActivity() {
                             sensorOrientation,
                             stops = listOf(singleBaseStop),
                             targetFps = info.videoFps,
-                            forceFastTnr = profile.lightweightGpuOnly,
+                            forceFastTnr = liteGpu,
                             hlg10Input = useHlg10Pipeline,
                             singleHasOis = info.stabilization.optical,
                             minZoom = minSingleZoom,
@@ -1600,10 +1626,12 @@ class MainActivity : AppCompatActivity() {
                     restartCamera()
                     return@launch
                 }
-                // On a transient MediaTek HAL startup refusal, rest briefly and retry dual-lens ONCE
-                // before ever falling back to single-camera (which lacks Gyro EIS & Horizon Lock).
-                if (framePipeline is DualZoomPipeline && preferredDualPair != VIDEO_MODE_MAIN_60 && !horizonLockEnabled) {
-                    if (!dualRetried) {
+                // If dual physical streams (30p or 60p) are refused by a vendor HAL:
+                //  - On known dual-lens MediaTek profiles, rest briefly and retry ONCE before fallback.
+                //  - On UNIVERSAL flagships (or after retry), disable dual-physical immediately and
+                //    recover seamlessly onto single-stream logical GPU HDR + Gyro EIS.
+                if (framePipeline is DualZoomPipeline && dualStops.isNotEmpty() && !horizonLockEnabled) {
+                    if (profile.dualZoomVideo && !dualRetried) {
                         dualRetried = true
                         Log.w(TAG, "Dual-lens startup refused, retrying once after HAL rest")
                         showTransitionCover()
@@ -1614,7 +1642,9 @@ class MainActivity : AppCompatActivity() {
                         return@launch
                     }
                     dualRefused = true
-                    Log.w(TAG, "Dual-lens session refused twice, falling back to the single camera")
+                    Log.w(TAG, "Dual-lens session refused, falling back to single-stream GPU pipeline")
+                    restartCamera(RECOVERY_DELAY_MS)
+                    return@launch
                 }
                 hideTransitionCover()
                 Toast.makeText(

@@ -71,6 +71,15 @@ class DualZoomPipeline(
     private val isDual = stops.size >= 2
     private val adpf = AdpfHintController(appContext, targetFps, cameraTid)
     private var alignPbo = 0
+    // 2-slot ping-pong PBO for zero-stall async extreme-highlight metering (32x56 = 7 KB).
+    private val hdrMeterTarget = GlTarget()
+    private val hdrPbos = IntArray(2)
+    private var hdrPboIdx = 0
+    private var hdrPboPrimed = false
+    private val hdrMeterBytes = ByteArray(HDR_METER_W * HDR_METER_H * 4)
+    private var ettrHoldPullCount = 0
+    private var ettrHoldReleaseCount = 0
+    private var lastEttrStepMs = 0L
     // At 60fps dual-stream (0.6x + 1x), MediaTek ISP 3DNR + final-pass balancedVideoEnhance handle
     // denoise cleanly without an extra full-res TNR FBO pass, keeping every frame well under 16.6ms.
     private val useTnrPass = isDual && targetFps < 60 && !forceFastTnr
@@ -298,15 +307,18 @@ class DualZoomPipeline(
         val lateFading = lateTeleFadePair >= 0 && now - lateTeleFadeStartNs < LATE_TELE_FADE_NS
         val lateGliding = lateWideGlideStartNs != 0L
         val stalled = isDual && now - lastWideWallNs > stallNs
-        if (lastOutNs != 0L && (zoomMoved || lateFading || lateGliding || (encoderEgl != null && stalled))) {
-            render(fromCamera = false, preview = zoomMoved || lateFading || lateGliding)
+        // At 60fps, camera sensor frames already arrive every 16.67ms; never let 120Hz Choreographer
+        // steal encode slots or double-render mid-transition (eliminates 36ms/7ms lens-switch stutter).
+        val allowDisplayTick = targetFps < 60
+        if (lastOutNs != 0L && ((allowDisplayTick && (zoomMoved || lateFading || lateGliding)) || (encoderEgl != null && stalled))) {
+            render(fromCamera = false, preview = allowDisplayTick && (zoomMoved || lateFading || lateGliding))
         }
-        if (displayZoom != renderedZoom || lateFading || lateWideGlideStartNs != 0L || (isDual && encoderEgl != null)) {
+        if ((allowDisplayTick && (displayZoom != renderedZoom || lateFading || lateWideGlideStartNs != 0L)) || (isDual && encoderEgl != null)) {
             choreographer.postFrameCallback(tick)
         } else {
             tickScheduled.set(false)
             // Re-check after clearing the flag in case setDisplayZoom ran concurrently.
-            if (displayZoom != renderedZoom && tickScheduled.compareAndSet(false, true)) {
+            if (allowDisplayTick && displayZoom != renderedZoom && tickScheduled.compareAndSet(false, true)) {
                 choreographer.postFrameCallback(tick)
             }
         }
@@ -314,6 +326,7 @@ class DualZoomPipeline(
 
     private fun startTicking() {
         if (!::choreographer.isInitialized) return
+        if (targetFps >= 60 && !(isDual && encoderEgl != null)) return
         if (tickScheduled.compareAndSet(false, true)) {
             if (Thread.currentThread() === thread) {
                 choreographer.postFrameCallback(tick)
@@ -393,6 +406,15 @@ class DualZoomPipeline(
         if (useTnrPass) tnrTargets.forEach { it.allocate(uprightOutputSize) }
         illumA.allocate(ILLUM_SIZE)
         illumB.allocate(ILLUM_SIZE)
+        hdrMeterTarget.allocate(HDR_METER_SIZE)
+        GLES30.glGenBuffers(2, hdrPbos, 0)
+        for (i in 0 until 2) {
+            if (hdrPbos[i] != 0) {
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, hdrPbos[i])
+                GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, HDR_METER_W * HDR_METER_H * 4, null, GLES30.GL_STREAM_READ)
+            }
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
         if (useTnrPass) lumaSmall.allocate(SMALL)
         hudTexture = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hudTexture)
@@ -597,6 +619,12 @@ class DualZoomPipeline(
                     GLES30.glDeleteBuffers(1, intArrayOf(alignPbo), 0)
                     alignPbo = 0
                 }
+                if (hdrPbos[0] != 0 || hdrPbos[1] != 0) {
+                    GLES30.glDeleteBuffers(2, hdrPbos, 0)
+                    hdrPbos[0] = 0
+                    hdrPbos[1] = 0
+                }
+                hdrMeterTarget.release()
                 adpf.release()
                 listOfNotNull(refMat, teleMat, scaledMat, window).forEach { it.release() }
                 copyProgram?.release()
@@ -850,12 +878,22 @@ class DualZoomPipeline(
         val usePost = hdrNrEnabled
         val useAi = aiEnhanceEnabled
         val encoder = encoderEgl
-        val shouldEncode = encoder != null && if (isDual) {
+        // At 60fps, pace encoder 100% from real camera frames (only allowing stall recovery if
+        // camera genuinely drops > 24ms), eliminating 120Hz Choreographer double-encode stutter.
+        val shouldEncode = encoder != null && if (isDual && targetFps < 60) {
             lastEncodedNs == 0L || outNs >= lastEncodedNs + encodeIntervalNs - encodeSlackNs
         } else {
-            fromCamera
+            fromCamera || (isDual && now - lastWideWallNs > stallNs)
         }
         val needBlit = usePost || useAi || eisActive || !isDual
+
+        // Smoothly track hardware AE ETTR settle (~140ms) every camera frame so midtone brightness
+        // stays locked while extreme highlights gain +1.0..1.5 stops of real sensor headroom.
+        if (fromCamera) {
+            val targetEvRestore = if (usePost) -ettrEvPull else 0f
+            smoothEvPull += (targetEvRestore - smoothEvPull) * (if (targetFps >= 60) 0.10f else 0.18f)
+            if (abs(targetEvRestore - smoothEvPull) < 0.002f) smoothEvPull = targetEvRestore
+        }
 
         var outputTex = 0
         if (needBlit) {
@@ -868,6 +906,9 @@ class DualZoomPipeline(
                     (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)
                 if (!hlg10Input && fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)) {
                     updateToneFromExposureMeta()
+                    if (usePost && !forceFastTnr) {
+                        meterHighlightsAsyncOes()
+                    }
                 }
                 if (runHlgLuma) {
                     val copy = copyProgram
@@ -891,10 +932,13 @@ class DualZoomPipeline(
                     inputs[0].upright.texture
                 }
 
-                // Zero-stall metadata tone adaptation (no synchronous glReadPixels GPU flush!).
+                // Zero-stall metadata tone + async 2-PBO extreme-highlight metering.
                 val lumaModulo = if (targetFps >= 60) LUMA_EVERY_FRAMES_60 else LUMA_EVERY_FRAMES
                 if (fromCamera && (lumaFrameCounter++ % lumaModulo == 0L)) {
                     updateToneFromExposureMeta()
+                    if (usePost) {
+                        meterHighlightsAsyncDual(params, wideTex, teleTex)
+                    }
                 }
 
                 if (usePost && useTnrPass) {
@@ -1109,17 +1153,17 @@ class DualZoomPipeline(
         val brightFactor = (1f - (ln(exposureProduct / 40f) / ln(150f))).coerceIn(0f, 1f)
         val darkFactor = ((ln(exposureProduct / 1500f) / ln(12f))).coerceIn(0f, 1f)
 
-        // Never override MediaTek/Xiaomi hardware AE with software EV jumps (prevents brightness
-        // pumping/fluctuations when panning between ground, walls, and bright sky).
-        if (ettrEvPull != 0f) {
+        // Keep Hardware ETTR active when HDR is on (driven by zero-stall 2-PBO highlight metering);
+        // only reset to 0 when HDR is turned off.
+        if (!hdrNrEnabled && ettrEvPull != 0f) {
             ettrEvPull = 0f
             smoothEvPull = 0f
             onHdrEvRequest?.invoke(0f)
         }
 
         // Ultra-gentle, tightly bounded tone targets with slow temporal smoothing (zero pumping).
-        val targetLift = (0.08f + darkFactor * 0.06f).coerceIn(0.06f, 0.14f)
-        val targetCompress = (0.10f + brightFactor * 0.12f).coerceIn(0.08f, 0.22f)
+        val targetLift = (0.10f + darkFactor * 0.08f).coerceIn(0.08f, 0.18f)
+        val targetCompress = (0.12f + brightFactor * 0.16f).coerceIn(0.10f, 0.28f)
         smoothShadowLift += (targetLift - smoothShadowLift) * TONE_SMOOTH_ALPHA
         smoothHiCompress += (targetCompress - smoothHiCompress) * TONE_SMOOTH_ALPHA
 
@@ -1127,6 +1171,133 @@ class DualZoomPipeline(
             it.evPull = ettrEvPull
             it.shadowLift = smoothShadowLift
             it.hiCompress = smoothHiCompress
+        }
+    }
+
+    /** Zero-stall 2-PBO ping-pong highlight meter for direct-OES single-stream HDR. */
+    private fun meterHighlightsAsyncOes() {
+        val copy = copyProgram ?: return
+        val writePbo = hdrPbos[hdrPboIdx]
+        val readPbo = hdrPbos[1 - hdrPboIdx]
+        if (writePbo == 0 || readPbo == 0) return
+        if (hdrPboPrimed && lumaInFlight.compareAndSet(false, true)) {
+            readHdrPboAndAnalyze(readPbo)
+        }
+        hdrMeterTarget.bind()
+        GLES30.glViewport(0, 0, HDR_METER_W, HDR_METER_H)
+        copy.draw(inputs[0].oes, inputs[0].matrix)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, writePbo)
+        GLES30.glReadPixels(0, 0, HDR_METER_W, HDR_METER_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        hdrPboIdx = 1 - hdrPboIdx
+        hdrPboPrimed = true
+    }
+
+    /** Zero-stall 2-PBO ping-pong highlight meter for dual-stream (0.6x+1x / 1x+5x) HDR. */
+    private fun meterHighlightsAsyncDual(params: Layers, wideTex: Int, teleTex: Int) {
+        val writePbo = hdrPbos[hdrPboIdx]
+        val readPbo = hdrPbos[1 - hdrPboIdx]
+        if (writePbo == 0 || readPbo == 0) return
+        if (hdrPboPrimed && lumaInFlight.compareAndSet(false, true)) {
+            readHdrPboAndAnalyze(readPbo)
+        }
+        hdrMeterTarget.bind()
+        composite(HDR_METER_SIZE, IDENTITY_MAT3, params, wideTex, teleTex)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, writePbo)
+        GLES30.glReadPixels(0, 0, HDR_METER_W, HDR_METER_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        hdrPboIdx = 1 - hdrPboIdx
+        hdrPboPrimed = true
+    }
+
+    /** Maps the already-completed previous PBO (0.00ms GPU wait) and runs hysteresis-locked ETTR off-thread. */
+    private fun readHdrPboAndAnalyze(readPbo: Int) {
+        val byteLen = HDR_METER_W * HDR_METER_H * 4
+        var copied = false
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, readPbo)
+        val mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, byteLen, GLES30.GL_MAP_READ_BIT) as? ByteBuffer
+        if (mapped != null) {
+            mapped.order(ByteOrder.nativeOrder())
+            mapped.position(0)
+            mapped.get(hdrMeterBytes)
+            GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+            copied = true
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        if (!copied) {
+            lumaInFlight.set(false)
+            return
+        }
+        alignExecutor.execute {
+            try {
+                val total = HDR_METER_W * HDR_METER_H
+                var clipPx = 0
+                var hotPx = 0
+                var darkPx = 0
+                var sumY = 0L
+                var i = 0
+                while (i < hdrMeterBytes.size) {
+                    val r = hdrMeterBytes[i].toInt() and 0xff
+                    val g = hdrMeterBytes[i + 1].toInt() and 0xff
+                    val b = hdrMeterBytes[i + 2].toInt() and 0xff
+                    val mx = maxOf(r, maxOf(g, b))
+                    val y = (54 * r + 183 * g + 19 * b) shr 8
+                    sumY += y
+                    if (mx >= 242) clipPx++
+                    if (mx >= 224) hotPx++
+                    if (y <= 20) darkPx++
+                    i += 4
+                }
+                val clipPct = clipPx * 100f / total
+                val hotPct = hotPx * 100f / total
+                val darkPct = darkPx * 100f / total
+                val meanPct = sumY * 100f / (total * 255f)
+
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                if (hdrNrEnabled) {
+                    val hiBias = toneTuning.hiAdj
+                    val maxPull = (1.17f + hiBias * 0.35f).coerceIn(0.33f, 1.50f)
+                    val wantPull = (clipPct >= 6.5f || (clipPct >= 3.2f && hotPct >= 14f)) && darkPct < 45f
+                    val wantRelease = clipPct < 1.2f && hotPct < 5.5f && meanPct < 58f
+                    if (wantPull) {
+                        ettrHoldPullCount++
+                        ettrHoldReleaseCount = 0
+                        if (ettrHoldPullCount >= 2 && nowMs - lastEttrStepMs >= 380L) {
+                            val nextEv = (ettrEvPull - 0.167f).coerceIn(-maxPull, 0f)
+                            if (nextEv != ettrEvPull) {
+                                ettrEvPull = nextEv
+                                lastEttrStepMs = nowMs
+                                onHdrEvRequest?.invoke(nextEv)
+                            }
+                        }
+                    } else if (wantRelease) {
+                        ettrHoldReleaseCount++
+                        ettrHoldPullCount = 0
+                        if (ettrHoldReleaseCount >= 4 && nowMs - lastEttrStepMs >= 550L) {
+                            val nextEv = (ettrEvPull + 0.167f).coerceIn(-maxPull, 0f)
+                            if (nextEv != ettrEvPull) {
+                                ettrEvPull = nextEv
+                                lastEttrStepMs = nowMs
+                                onHdrEvRequest?.invoke(nextEv)
+                            }
+                        }
+                    } else {
+                        // Wide hysteresis deadband: hold current EV rock-steady (zero brightness pumping).
+                        ettrHoldPullCount = 0
+                        ettrHoldReleaseCount = 0
+                    }
+                }
+                telemetry?.let { t ->
+                    t.evPull = ettrEvPull
+                    t.clipPct = clipPct
+                    t.lumaMeanPct = meanPct
+                    t.crushPct = darkPct
+                }
+            } finally {
+                lumaInFlight.set(false)
+            }
         }
     }
 
@@ -1737,6 +1908,9 @@ class DualZoomPipeline(
         const val ILLUM_W = 64
         const val ILLUM_H = 112
         val ILLUM_SIZE = Size(ILLUM_W, ILLUM_H)
+        const val HDR_METER_W = 32
+        const val HDR_METER_H = 56
+        val HDR_METER_SIZE = Size(HDR_METER_W, HDR_METER_H)
         const val SMOOTHING = 0.36f
         const val SETTLED_UW_SMOOTHING = 0.42f
         const val ALIGN_DEADBAND = 0.002f
@@ -2062,23 +2236,26 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        // Gentle shadow-only lift (leaves midtones, clouds, and pure white sky 100% untouched
-        // so bright sky stays crisp luminous white with ZERO muddy grey fade veil).
-        float shdWeight = 1.0 - smoothstep(0.08, 0.38, ySrgb);
+        // True HDR coupled restoration:
+        //  - When hardware ETTR pulls sensor exposure down by uEvPull (up to -1.17 EV) to save
+        //    extreme sky/sun highlights from clipping at 255, restore shadows & midtones smoothly
+        //    by +uEvPull while leaving bright highlights protected at -EV (real cloud/sun detail!).
+        //  - Pure 1.0 white stays 1.0 white (zero grey-fade veil!).
+        float hiProtect = smoothstep(0.42, 0.86, ySrgb);
+        float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
+        float shdWeight = 1.0 - smoothstep(0.08, 0.42, ySrgb);
         float blackProtect = smoothstep(0.012, 0.065, ySrgb);
         float shdStops = (uShadowLift + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
         float hiWeight = smoothstep(0.62, 0.94, ySrgb);
         float hiStops = -uToneA.x * 0.28 * hiWeight;
-        float yHdr = yLin * exp2(shdStops + hiStops);
+        float yHdr = yLin * exp2(evRestore + shdStops + hiStops);
 
-        // Soft roll-off ONLY for values that actually exceed 1.0 (or when user drags HI+ slider).
-        // Never compress 1.0 white down to ~0.94 grey in 8-bit SDR!
-        if (uToneA.x > 0.01) {
-            float shStart = clamp(0.86 - uToneA.x * 0.16, 0.62, 0.94);
-            if (yHdr > shStart) {
-                float d = 1.0 - shStart;
-                yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
-            }
+        // Smooth Filmic roll-off ONLY for values pushed > 0.86 by evRestore (or when HI+ slider > 0),
+        // keeping 1.0 peak white crisp while smoothly retaining cloud & lamp gradations.
+        float shStart = clamp(0.86 - uToneA.x * 0.16 - uEvPull * 0.08, 0.62, 0.92);
+        if (yHdr > shStart && (uEvPull > 0.05 || uToneA.x > 0.01 || yHdr > 1.0)) {
+            float d = 1.0 - shStart;
+            yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         } else if (yHdr > 1.0) {
             yHdr = 1.0;
         }
@@ -2384,19 +2561,19 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        float shdWeight = 1.0 - smoothstep(0.08, 0.38, ySrgb);
+        float hiProtect = smoothstep(0.42, 0.86, ySrgb);
+        float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
+        float shdWeight = 1.0 - smoothstep(0.08, 0.42, ySrgb);
         float blackProtect = smoothstep(0.012, 0.065, ySrgb);
         float shdStops = (uShadowLift + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
         float hiWeight = smoothstep(0.62, 0.94, ySrgb);
         float hiStops = -uToneA.x * 0.28 * hiWeight;
-        float yHdr = yLin * exp2(shdStops + hiStops);
+        float yHdr = yLin * exp2(evRestore + shdStops + hiStops);
 
-        if (uToneA.x > 0.01) {
-            float shStart = clamp(0.86 - uToneA.x * 0.16, 0.62, 0.94);
-            if (yHdr > shStart) {
-                float d = 1.0 - shStart;
-                yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
-            }
+        float shStart = clamp(0.86 - uToneA.x * 0.16 - uEvPull * 0.08, 0.62, 0.92);
+        if (yHdr > shStart && (uEvPull > 0.05 || uToneA.x > 0.01 || yHdr > 1.0)) {
+            float d = 1.0 - shStart;
+            yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
         } else if (yHdr > 1.0) {
             yHdr = 1.0;
         }

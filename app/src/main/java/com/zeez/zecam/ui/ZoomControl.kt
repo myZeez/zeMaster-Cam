@@ -444,9 +444,9 @@ class ZoomControl(
     private companion object {
         val CLASSIC_FOCAL_MMS = listOf(15, 23, 35, 50, 70, 115)
         const val DEFAULT_MAIN_FOCAL_MM = 23
-        const val ANIMATION_BASE_MS = 380f
-        const val ANIMATION_MS_PER_STOP = 240f
-        const val ANIMATION_MAX_MS = 1050L
+        const val ANIMATION_BASE_MS = 480f
+        const val ANIMATION_MS_PER_STOP = 280f
+        const val ANIMATION_MAX_MS = 1150L
         const val INDICATOR_HOLD_MS = 900L
         const val INDICATOR_FADE_MS = 250L
         const val DIAL_DP_PER_DOUBLING = 110f

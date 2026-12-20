@@ -116,6 +116,10 @@ class DualZoomPipeline(
     // smoothly over LATE_TELE_FADE_NS instead of popping.
     private var lateTeleFadePair = -1
     private var lateTeleFadeStartNs = 0L
+    // Temporally smoothed teleMix so fast zoom sweeps across 0.80x..0.92x always crossfade
+    // over a silky ~160-200ms (~10-12 frames at 60fps) instead of a 3-frame abrupt snap.
+    private var smoothTeleMix = -1f
+    private var lastMixWallNs = 0L
     // If zooming down into a wider lens (e.g. 5x -> 0.6x) and the wide lens wakes up slightly
     // after zoom passed 1x, smoothly glide visual zoom from the held stop to displayZoom instead
     // of snapping in one frame.
@@ -541,6 +545,7 @@ class DualZoomPipeline(
             }
             alignments[index].needsRefresh = true
             lateTeleFadePair = -1
+            smoothTeleMix = -1f
             onPairLive = onLive
         }
     }
@@ -667,8 +672,8 @@ class DualZoomPipeline(
         val zoomSteady = displayZoom == renderedZoom && lateWideGlideStartNs == 0L
         val curZoom = displayZoom ?: stops[pair]
         val a = alignments[pair]
-        // Freeze position alignment once settled on 5x tele (zero "kedut-kedut"), while keeping
-        // alignment fresh on 1x / 0.6x at a calm cadence once locked (fast 6-frame cadence until locked).
+        // Keep UW <-> Main alignment continuously fresh even during zoom glides (< 1.25x) so
+        // close-up parallax locks pixel-perfect before the 0.80x..0.92x crossfade; freeze only on 5x tele.
         val settledOnTele = pair >= mainIndex && curZoom >= teleStop * switchStart
         val alignPeriod = when {
             !a.aligned || a.needsRefresh -> ALIGN_EVERY_FRAMES_FAST
@@ -676,8 +681,9 @@ class DualZoomPipeline(
             pair >= mainIndex -> ALIGN_EVERY_FRAMES_MAIN
             else -> ALIGN_EVERY_FRAMES_UW
         }
-        val allowPeriodicAlign = zoomSteady && !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
-        if (live && (!a.aligned || a.needsRefresh || allowPeriodicAlign)) {
+        val allowAlignNow = (zoomSteady || (pair < mainIndex && curZoom < teleStop * 1.25f)) &&
+            !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
+        if (live && (!a.aligned || a.needsRefresh || allowAlignNow)) {
             measureAlignment()
         }
         render(fromCamera = true, preview = true)
@@ -1287,12 +1293,25 @@ class DualZoomPipeline(
         } else {
             0f
         }
-        val teleMix = if (rPair == lateTeleFadePair && baseMix > 0f) {
+        val rawTeleMix = if (rPair == lateTeleFadePair && baseMix > 0f) {
             val fade = smootherstep(((nowNs - lateTeleFadeStartNs).toFloat() / LATE_TELE_FADE_NS).coerceIn(0f, 1f))
             if (fade >= 1f) lateTeleFadePair = -1
             baseMix * fade
         } else {
             baseMix
+        }
+        // Silky time-damped crossfade alpha: prevents 3-frame abrupt snaps during fast lens taps
+        // while keeping full responsiveness (tau = 42ms -> smooth ~160ms melt across 0.80x..0.92x).
+        val dtMixSec = if (lastMixWallNs == 0L) 0.016f else ((nowNs - lastMixWallNs) * 1e-9f).coerceIn(0.001f, 0.06f)
+        lastMixWallNs = nowNs
+        val teleMix = if (smoothTeleMix < 0f) {
+            smoothTeleMix = rawTeleMix
+            rawTeleMix
+        } else {
+            val mixAlpha = 1f - exp(-dtMixSec / TELE_MIX_TAU_SEC)
+            smoothTeleMix += (rawTeleMix - smoothTeleMix) * mixAlpha
+            if (abs(rawTeleMix - smoothTeleMix) < 0.003f) smoothTeleMix = rawTeleMix
+            smoothTeleMix.coerceIn(0f, 1f)
         }
 
         // True calibrated optical scale correction between the pair's wide and tele sensors so
@@ -1483,7 +1502,7 @@ class DualZoomPipeline(
                 val scaled = scaledMat
                 if (needScaleCal && scaled != null) {
                     var bestRelScale = 1.0f
-                    val coarse = floatArrayOf(0.90f, 0.94f, 0.97f, 1.00f, 1.03f, 1.06f, 1.10f)
+                    val coarse = floatArrayOf(0.86f, 0.91f, 0.96f, 1.00f, 1.05f, 1.10f, 1.15f, 1.20f, 1.25f)
                     for (s in coarse) {
                         val candidate = if (s == 1.0f) teleCopy else scaleCentered(teleCopy, scaled, s)
                         val sh = Imgproc.phaseCorrelate(ref, candidate, window, phaseResponse)
@@ -1493,9 +1512,9 @@ class DualZoomPipeline(
                             bestRelScale = s
                         }
                     }
-                    // Fine step around best coarse scale (+/- 0.015).
-                    for (delta in floatArrayOf(-0.015f, 0.015f)) {
-                        val s = (bestRelScale + delta).coerceIn(0.88f, 1.12f)
+                    // Fine step around best coarse scale (+/- 0.015, +/- 0.030).
+                    for (delta in floatArrayOf(-0.030f, -0.015f, 0.015f, 0.030f)) {
+                        val s = (bestRelScale + delta).coerceIn(0.82f, 1.30f)
                         val candidate = scaleCentered(teleCopy, scaled, s)
                         val sh = Imgproc.phaseCorrelate(ref, candidate, window, phaseResponse)
                         if (phaseResponse[0] > bestResp) {
@@ -1507,9 +1526,9 @@ class DualZoomPipeline(
                     // scaleCentered(tele, s) zooms tele in by s; matching that in layers() multiplies
                     // tele's effective stop by 1/s (for pair 1) or wide's stop by s (for pair 0).
                     bestScale = if (alignPair < mainIndex) {
-                        (curScaleFix * bestRelScale).coerceIn(0.88f, 1.12f)
+                        (curScaleFix * bestRelScale).coerceIn(0.82f, 1.30f)
                     } else {
-                        (curScaleFix / bestRelScale).coerceIn(0.88f, 1.12f)
+                        (curScaleFix / bestRelScale).coerceIn(0.82f, 1.30f)
                     }
                 }
 
@@ -1530,7 +1549,9 @@ class DualZoomPipeline(
                         // Reject low-confidence phaseCorrelate peaks once settled so noisy frames
                         // never knock 0.6x or 5x off-center.
                         if (!first && bestResp < MIN_RESPONSE_SETTLED) return@post
+                        var scaleJustChanged = false
                         if (needScaleCal && bestResp >= MIN_RESPONSE_SCALE) {
+                            scaleJustChanged = abs(bestScale - a.scaleFix) > 0.01f
                             a.scaleFix = bestScale
                             a.scaleCalibrated = true
                             Log.d(TAG, "Pair $alignPair calibrated optical scaleFix=$bestScale (resp=$bestResp)")
@@ -1571,7 +1592,7 @@ class DualZoomPipeline(
                             lateTeleFadeStartNs = System.nanoTime()
                         }
                         a.aligned = true
-                        a.needsRefresh = false
+                        a.needsRefresh = scaleJustChanged
                         if (first) Log.d(TAG, "Pair $alignPair aligned: shift ($dx, $dy), scale=${a.scaleFix}, gains ${a.gain.joinToString()}, response $bestResp")
                     }
                 }
@@ -1679,10 +1700,11 @@ class DualZoomPipeline(
         const val LATE_WIDE_GLIDE_NS = 240_000_000L
         // Alignment: how often (wide frames), on what, how much each new measurement counts, and
         // when one is trusted. 96x160 is 3.75x lighter than 180x320 while phaseCorrelate stays sub-pixel.
-        const val ALIGN_EVERY_FRAMES_FAST = 6L
-        const val ALIGN_EVERY_FRAMES_MAIN = 24L
-        const val ALIGN_EVERY_FRAMES_UW = 24L
-        const val ALIGN_EVERY_FRAMES_60 = 45L
+        const val ALIGN_EVERY_FRAMES_FAST = 4L
+        const val ALIGN_EVERY_FRAMES_MAIN = 12L
+        const val ALIGN_EVERY_FRAMES_UW = 10L
+        const val ALIGN_EVERY_FRAMES_60 = 15L
+        const val TELE_MIX_TAU_SEC = 0.042f
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 12L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -1693,26 +1715,26 @@ class DualZoomPipeline(
         const val ILLUM_W = 64
         const val ILLUM_H = 112
         val ILLUM_SIZE = Size(ILLUM_W, ILLUM_H)
-        const val SMOOTHING = 0.24f
-        const val SETTLED_UW_SMOOTHING = 0.08f
-        const val ALIGN_DEADBAND = 0.008f
-        const val OUTLIER_JUMP = 0.055f
-        const val OUTLIER_AGREE = 0.025f
-        const val MIN_RESPONSE = 0.15
-        const val MIN_RESPONSE_SETTLED = 0.22
-        const val MIN_RESPONSE_SCALE = 0.20
+        const val SMOOTHING = 0.36f
+        const val SETTLED_UW_SMOOTHING = 0.42f
+        const val ALIGN_DEADBAND = 0.002f
+        const val OUTLIER_JUMP = 0.13f
+        const val OUTLIER_AGREE = 0.035f
+        const val MIN_RESPONSE = 0.14
+        const val MIN_RESPONSE_SETTLED = 0.18
+        const val MIN_RESPONSE_SCALE = 0.18
         const val MAX_SHIFT = 0.25f
         // Max shift applied directly to UW / Tele to lock their optical center onto 1x without drift.
-        const val MAX_ANCHOR_SHIFT = 0.18f
+        const val MAX_ANCHOR_SHIFT = 0.20f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
         // Smooth dual-stream crossfade windows:
-        //  - UW <-> Main: starts smooth feathered blend at 0.80x, completes handoff by 0.90x (and
-        //    feathers outer border seamlessly through 1.00x so 0.6x <-> 1.0x feels like one lens).
+        //  - UW <-> Main: starts smooth feathered blend at 0.80x, completes handoff by 0.92x with
+        //    time-damped alpha (~160-200ms silk melt) and wide edge feather through 1.00x.
         //  - Main <-> Tele: 4.00x..5.00x quintic smootherstep.
         const val ALIGN_FROM_FRACTION = 0.12f
         const val SWITCH_START_UW = 0.80f
-        const val SWITCH_END_UW = 0.90f
+        const val SWITCH_END_UW = 0.92f
         const val SWITCH_START_TELE = 0.80f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele
@@ -1741,7 +1763,7 @@ void main() {
         // Keep edge feather wide & silky whenever 1x's edge is still inside the frame (uTeleK > 1.0,
         // e.g. 0.80x..0.99x) so the centered 1x frame melts invisibly into the aligned 0.6x border.
         float edgeVisible = clamp((uTeleK - 1.0) * 6.0, 0.0, 1.0);
-        float feather = max(mix(0.12, 0.004, uTeleMix), edgeVisible * 0.085);
+        float feather = max(mix(0.14, 0.004, uTeleMix), edgeVisible * 0.11);
         float cover = (uTeleMix >= 0.999 && uTeleK <= 1.001) ? 1.0 : smoothstep(0.0, feather, min(d.x, d.y));
         vec3 tc = texture(uTele, clamp(teleUv, 0.0, 1.0)).rgb * uTeleGain;
         c = mix(c, tc, uTeleMix * cover);

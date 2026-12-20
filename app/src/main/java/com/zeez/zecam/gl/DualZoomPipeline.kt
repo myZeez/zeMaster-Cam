@@ -242,6 +242,7 @@ class DualZoomPipeline(
     private var aiEnhanceEnabled = true
 
     private var lastDigitalCrop = 1f
+    private var lastUwBoost = 0f
 
     @Volatile
     private var displayZoom: Float? = null
@@ -672,18 +673,20 @@ class DualZoomPipeline(
         val zoomSteady = displayZoom == renderedZoom && lateWideGlideStartNs == 0L
         val curZoom = displayZoom ?: stops[pair]
         val a = alignments[pair]
-        // Keep UW <-> Main alignment continuously fresh even during zoom glides (< 1.25x) so
-        // close-up parallax locks pixel-perfect before the 0.80x..0.92x crossfade; freeze only on 5x tele.
+        // Keep UW <-> Main alignment continuously fresh when settled at 0.6x or 1x, but FREEZE
+        // updates during the active crossfade (0.01..0.99) so alignment never jolts mid-blend.
         val settledOnTele = pair >= mainIndex && curZoom >= teleStop * switchStart
+        val midCrossfade = smoothTeleMix in 0.01f..0.99f
         val alignPeriod = when {
             !a.aligned || a.needsRefresh -> ALIGN_EVERY_FRAMES_FAST
             targetFps >= 60 -> ALIGN_EVERY_FRAMES_60
             pair >= mainIndex -> ALIGN_EVERY_FRAMES_MAIN
             else -> ALIGN_EVERY_FRAMES_UW
         }
-        val allowAlignNow = (zoomSteady || (pair < mainIndex && curZoom < teleStop * 1.25f)) &&
+        val allowAlignNow = !midCrossfade &&
+            (zoomSteady || (pair < mainIndex && curZoom < teleStop * 1.25f)) &&
             !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
-        if (live && (!a.aligned || a.needsRefresh || allowAlignNow)) {
+        if (live && !midCrossfade && (!a.aligned || a.needsRefresh || allowAlignNow)) {
             measureAlignment()
         }
         render(fromCamera = true, preview = true)
@@ -830,8 +833,18 @@ class DualZoomPipeline(
             val singleOpticalBase = if (effective1xZoom < 0.98f) (minZoom * stops[0]).coerceAtLeast(0.45f) else stops[0]
             (effective1xZoom / singleOpticalBase.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
         } else {
-            val activeStop = if (params.teleMix >= 0.5f) stops[rPair + 1] else stops[rPair]
+            // Smooth continuous interpolation of active optical stop across the crossfade
+            // (eliminates the 1-frame RCAS sharpening step at teleMix == 0.5).
+            val m = params.teleMix.coerceIn(0f, 1f)
+            val activeStop = stops[rPair] + (stops[rPair + 1] - stops[rPair]) * m
             (zoom / activeStop.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
+        }
+        lastUwBoost = if (!isDual) {
+            if (effective1xZoom < 0.98f) 1f else 0f
+        } else if (rPair < mainIndex) {
+            (1f - params.teleMix).coerceIn(0f, 1f)
+        } else {
+            0f
         }
 
         val usePost = hdrNrEnabled
@@ -1059,7 +1072,7 @@ class DualZoomPipeline(
         val tt = toneTuning
         if (blitUToneALoc >= 0) {
             GLES30.glUniform4f(blitUToneALoc, tt.hiAdj, tt.shdAdj, tt.conAdj, tt.satAdj)
-            GLES30.glUniform4f(blitUToneBLoc, tt.nrScale, tt.detScale, 0f, 0f)
+            GLES30.glUniform4f(blitUToneBLoc, tt.nrScale, tt.detScale, lastUwBoost, 0f)
         }
         if (blitUHlgInputLoc >= 0) {
             GLES30.glUniform1i(blitUHlgInputLoc, if (hlg10Input) 1 else 0)
@@ -1377,15 +1390,24 @@ class DualZoomPipeline(
             }
         }
 
-        // Two-way exposure & white-balance matching across the blend window:
-        // Wide smoothly warms/tints halfway toward Tele before the crossfade, while Tele starts
-        // matched to Wide's tone and glides smoothly to its own true tone by teleMix = 1.0,
-        // eliminating any brightness/color step ("jedug") at the switch point.
+        // Two-way exposure & white-balance matching:
+        //  - For UW + Main (Pair 0): continuously match 0.6x UW toward 1x Main's superior Light
+        //    Fusion 900 white balance & exposure even at 0.60x (72% baseline -> 100% at handoff),
+        //    so 0.6x color doesn't look washed-out or cooler and switching 0.6x <-> 1x has zero flash.
+        //  - For Main + Tele (Pair 1): glide Main halfway toward Tele as zoom approaches 5x.
         val gR = a.gain[0]
         val gG = a.gain[1]
         val gB = a.gain[2]
-        val wideTint = toward * (0.55f + 0.45f * teleMix)
-        val teleTint = (1f - teleMix) * 0.45f
+        val wideTint = if (rPair < mainIndex) {
+            0.72f + 0.28f * teleMix
+        } else {
+            toward * (0.55f + 0.45f * teleMix)
+        }
+        val teleTint = if (rPair < mainIndex) {
+            (1f - teleMix) * 0.22f
+        } else {
+            (1f - teleMix) * 0.45f
+        }
         val invR = (1f / gR).coerceIn(MIN_GAIN, MAX_GAIN)
         val invG = (1f / gG).coerceIn(MIN_GAIN, MAX_GAIN)
         val invB = (1f / gB).coerceIn(MIN_GAIN, MAX_GAIN)
@@ -1538,10 +1560,10 @@ class DualZoomPipeline(
                     val rawG0 = if (wideMeans[0] > 4f) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
                     val rawG1 = if (wideMeans[1] > 4f) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
                     val rawG2 = if (wideMeans[2] > 4f) (means[2] / wideMeans[2]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
-                    val gMean = (rawG0 + rawG1 + rawG2) / 3f
-                    val g0 = rawG0.coerceIn(gMean * 0.86f, gMean * 1.14f)
-                    val g1 = rawG1.coerceIn(gMean * 0.86f, gMean * 1.14f)
-                    val g2 = rawG2.coerceIn(gMean * 0.86f, gMean * 1.14f)
+                    val gMean = ((rawG0 + rawG1 + rawG2) / 3f).coerceIn(0.78f, 1.28f)
+                    val g0 = rawG0.coerceIn(gMean * 0.85f, gMean * 1.15f)
+                    val g1 = rawG1.coerceIn(gMean * 0.85f, gMean * 1.15f)
+                    val g2 = rawG2.coerceIn(gMean * 0.85f, gMean * 1.15f)
                     handler.post {
                         val a = alignments[alignPair]
                         val first = !a.aligned
@@ -1704,7 +1726,7 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
         const val ALIGN_EVERY_FRAMES_60 = 15L
-        const val TELE_MIX_TAU_SEC = 0.042f
+        const val TELE_MIX_TAU_SEC = 0.068f
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 12L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -1729,12 +1751,12 @@ class DualZoomPipeline(
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
         // Smooth dual-stream crossfade windows:
-        //  - UW <-> Main: starts smooth feathered blend at 0.80x, completes handoff by 0.92x with
-        //    time-damped alpha (~160-200ms silk melt) and wide edge feather through 1.00x.
+        //  - UW <-> Main: starts smooth feathered blend at 0.78x and completes handoff smoothly
+        //    by 0.96x with time-damped alpha (tau=68ms -> silky ~220ms melt) and wide edge feather.
         //  - Main <-> Tele: 4.00x..5.00x quintic smootherstep.
         const val ALIGN_FROM_FRACTION = 0.12f
-        const val SWITCH_START_UW = 0.80f
-        const val SWITCH_END_UW = 0.92f
+        const val SWITCH_START_UW = 0.78f
+        const val SWITCH_END_UW = 0.96f
         const val SWITCH_START_TELE = 0.80f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele
@@ -1754,21 +1776,27 @@ uniform vec3 uTeleGain;
 uniform float uTeleMix;
 uniform mat3 uOut;
 out vec4 color;
+vec3 softGain(vec3 rgb, vec3 gain) {
+    vec3 g = rgb * gain;
+    // Soft highlight roll-off above 0.90 so boosting a darker 0.6x UW never clips white skies.
+    vec3 over = max(g - vec3(0.90), vec3(0.0));
+    return min(g, vec3(0.90)) + over / (vec3(1.0) + over * 10.0) * 0.10 * 10.0;
+}
 void main() {
     vec2 uv = (uOut * vec3(vTc, 1.0)).xy;
-    vec3 c = texture(uWide, clamp(0.5 + (uv - 0.5) * uWideK - uWideShift, 0.0, 1.0)).rgb * uWideGain;
+    vec3 c = softGain(texture(uWide, clamp(0.5 + (uv - 0.5) * uWideK - uWideShift, 0.0, 1.0)).rgb, uWideGain);
     if (uTeleMix > 0.0) {
         vec2 teleUv = 0.5 + (uv - 0.5) * uTeleK + uTeleShift;
         vec2 d = min(teleUv, 1.0 - teleUv);
-        // Keep edge feather wide & silky whenever 1x's edge is still inside the frame (uTeleK > 1.0,
-        // e.g. 0.80x..0.99x) so the centered 1x frame melts invisibly into the aligned 0.6x border.
+        // Keep edge feather wide & silky whenever 1x's edge is still inside the frame (uTeleK > 1.0)
+        // so the centered 1x frame melts invisibly into the aligned 0.6x border.
         float edgeVisible = clamp((uTeleK - 1.0) * 6.0, 0.0, 1.0);
-        float feather = max(mix(0.14, 0.004, uTeleMix), edgeVisible * 0.11);
+        float feather = max(mix(0.16, 0.004, uTeleMix), edgeVisible * 0.12);
         float cover = (uTeleMix >= 0.999 && uTeleK <= 1.001) ? 1.0 : smoothstep(0.0, feather, min(d.x, d.y));
-        vec3 tc = texture(uTele, clamp(teleUv, 0.0, 1.0)).rgb * uTeleGain;
+        vec3 tc = softGain(texture(uTele, clamp(teleUv, 0.0, 1.0)).rgb, uTeleGain);
         c = mix(c, tc, uTeleMix * cover);
     }
-    color = vec4(min(c, vec3(1.0)), 1.0);
+    color = vec4(clamp(c, 0.0, 1.0), 1.0);
 }"""
 
         // Pass 2: ISO- & Shadow-Lift-Adaptive Luma/Chroma Bilateral + Variance-Guided Temporal NR.
@@ -1964,13 +1992,17 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     float deltaY = 0.0;
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
+        float uwBoost = clamp(uToneB.z, 0.0, 1.0);
         float cropT = clamp((uDigitalCrop - 1.12) / 2.4, 0.0, 1.0);
-        float detailAmt = mix(0.04, 0.42, cropT) * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
+        // Compensate 0.6x UW's softer 12MP optics with halo-free, skin-protected RCAS clarity
+        // that glides smoothly down to 0 as 1x Main blends in.
+        float baseDetail = max(mix(0.04, 0.42, cropT), uwBoost * 0.28);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
         float edgeMask = smoothstep(nf * 1.25, nf * 4.0, localRange);
         float lumaMask = smoothstep(0.07, 0.26, cleanY) * (1.0 - smoothstep(0.86, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.8);
         float highPass = cleanY - yAvg;
-        float maxBoost = mix(0.024, 0.072, cropT) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        float maxBoost = max(mix(0.024, 0.072, cropT), uwBoost * 0.044) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
         deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.0, -maxBoost, maxBoost);
     }
 
@@ -2051,28 +2083,31 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        // Zero default contrast flattening (relax = 0.0) so clouds & highlights keep full crisp
-        // native separation; CON / SHD sliders remain live for manual adjustment.
-        float hdrRelax = clamp(-uToneA.z * 0.24, -0.22, 0.36);
+        // Zero default contrast flattening on 1x; subtle +0.035 contrast firmness on 0.6x UW
+        // so UW doesn't look flat/milky compared to 1x Main.
+        float uwBoost = clamp(uToneB.z, 0.0, 1.0);
+        float hdrRelax = clamp(-uToneA.z * 0.24 - uwBoost * 0.035, -0.24, 0.36);
         float hdrToe = clamp(0.02 + uToneA.y * 0.06, -0.05, 0.14);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
-        // SDR: faithful 1:1 native ISP tone curve; only adjusts when user moves Tone sliders.
-        float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.24, -0.22, 0.36), clamp(uToneA.y * 0.08, -0.05, 0.18));
+        // SDR: faithful 1:1 native ISP tone curve; subtle +0.035 contrast firmness on 0.6x UW.
+        float uwBoost = clamp(uToneB.z, 0.0, 1.0);
+        float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.24 - uwBoost * 0.035, -0.24, 0.36), clamp(uToneA.y * 0.08, -0.05, 0.18));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     }
 
     vec3 scaled = lin * (yOutLin / yLin);
     vec3 inGamut = gamutPreserveHue(scaled, yOutLin);
 
-    // 100% neutral native ISP color (base = 1.00) with only a light anti-clip guard > 0.82 sat.
+    // 100% neutral native ISP color on 1x; gentle +6% color richness on 0.6x UW to match 1x vibrancy.
     vec3 tmpSrgb = safeToSrgb(inGamut);
     float mx = max(tmpSrgb.r, max(tmpSrgb.g, tmpSrgb.b));
     float mn = min(tmpSrgb.r, min(tmpSrgb.g, tmpSrgb.b));
     float sat = (mx - mn) / max(mx, 0.001);
     float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.82) * 0.25);
-    float satGain = clamp((1.0 + uToneA.w * 0.30) * neonGuard, 0.40, 1.32);
+    float uwSatBoost = clamp(uToneB.z, 0.0, 1.0) * 0.06;
+    float satGain = clamp((1.0 + uwSatBoost + uToneA.w * 0.30) * neonGuard, 0.40, 1.32);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
     vec3 outSrgb = safeToSrgb(finalLin);
@@ -2199,13 +2234,17 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     float deltaY = 0.0;
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
+        float uwBoost = clamp(uToneB.z, 0.0, 1.0);
         float cropT = clamp((uDigitalCrop - 1.12) / 2.4, 0.0, 1.0);
-        float detailAmt = mix(0.04, 0.42, cropT) * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
+        // Compensate 0.6x UW's softer 12MP optics with halo-free, skin-protected RCAS clarity
+        // that glides smoothly down to 0 as 1x Main blends in.
+        float baseDetail = max(mix(0.04, 0.42, cropT), uwBoost * 0.28);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
         float edgeMask = smoothstep(nf * 1.25, nf * 4.0, localRange);
         float lumaMask = smoothstep(0.07, 0.26, cleanY) * (1.0 - smoothstep(0.86, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.8);
         float highPass = cleanY - yAvg;
-        float maxBoost = mix(0.024, 0.072, cropT) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        float maxBoost = max(mix(0.024, 0.072, cropT), uwBoost * 0.044) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
         deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.0, -maxBoost, maxBoost);
     }
 

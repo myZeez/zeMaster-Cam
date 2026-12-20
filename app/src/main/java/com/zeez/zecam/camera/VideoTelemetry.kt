@@ -5,12 +5,14 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import java.io.BufferedWriter
 import java.io.File
 import java.io.FileWriter
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
  * Real-time video telemetry for HDR / WB / exposure tuning:
@@ -49,10 +51,18 @@ class VideoTelemetry {
     @Volatile var hiCompress: Float = 0f
     @Volatile var frameDeltaMs: Float = 33.3f
 
+    @Volatile private var activeRecording = false
     private var writer: BufferedWriter? = null
     private var recordStartMs = 0L
     private var lastFrameMs = 0L
     private val csvRow = StringBuilder(192)
+    // Dedicated low-priority background IO thread so FUSE / sdcardfs 8KB flushes NEVER stall the 60fps GL thread.
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "VideoTelemetryIO").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }
+    }
 
     private val bgPaint = Paint().apply {
         color = Color.argb(150, 0, 0, 0)
@@ -68,55 +78,60 @@ class VideoTelemetry {
         color = Color.rgb(255, 205, 60)
     }
 
-    @Synchronized
     fun startCsv(dir: File, baseName: String) {
         stopCsv()
-        runCatching {
-            dir.mkdirs()
-            val file = File(dir, "${baseName}_meta.csv")
-            val bw = BufferedWriter(FileWriter(file))
-            bw.write("t_ms,dt_ms,fps,eis,zoom,lens,iso,shutter_ms,ev_pull,kelvin,r_gain,g_gain,b_gain,luma_pct,p05_pct,p95_pct,clip_pct,crush_pct,shd_lift,hi_comp,faces,vhdr_req,vhdr_res,ainr_req,gpu_hdr_nr\n")
-            writer = bw
-            recordStartMs = SystemClock.elapsedRealtime()
-            lastFrameMs = recordStartMs
-            Log.d(TAG, "Telemetry CSV started: ${file.absolutePath}")
-        }.onFailure { Log.w(TAG, "Telemetry CSV start failed", it) }
+        val startNow = SystemClock.elapsedRealtime()
+        recordStartMs = startNow
+        lastFrameMs = startNow
+        activeRecording = true
+        ioExecutor.execute {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            runCatching {
+                dir.mkdirs()
+                val file = File(dir, "${baseName}_meta.csv")
+                val bw = BufferedWriter(FileWriter(file), 32 * 1024)
+                bw.write("t_ms,dt_ms,fps,eis,zoom,lens,iso,shutter_ms,ev_pull,kelvin,r_gain,g_gain,b_gain,luma_pct,p05_pct,p95_pct,clip_pct,crush_pct,shd_lift,hi_comp,faces,vhdr_req,vhdr_res,ainr_req,gpu_hdr_nr\n")
+                writer = bw
+                Log.d(TAG, "Telemetry CSV started: ${file.absolutePath}")
+            }.onFailure { Log.w(TAG, "Telemetry CSV start failed", it) }
+        }
     }
 
-    @Synchronized
+    /** Lock-free, zero-disk-I/O per-frame telemetry capture (called solely from the GL render thread). */
     fun logFrame() {
-        val bw = writer ?: return
+        if (!activeRecording) return
         val now = SystemClock.elapsedRealtime()
         val dt = (now - lastFrameMs).coerceAtLeast(0L)
         lastFrameMs = now
         frameDeltaMs = dt.toFloat()
         val t = now - recordStartMs
         val shutterMs = exposureNs / 1_000_000f
-        runCatching {
-            val sb = csvRow
-            sb.setLength(0)
-            sb.append(t).append(',').append(dt).append(',').append(targetFps).append(',')
-                .append(eisTag).append(',')
-            appendFixed2(sb, zoom).append(',').append(activeLens).append(',')
-                .append(iso).append(',')
-            appendFixed2(sb, shutterMs).append(',')
-            appendFixed2(sb, evPull).append(',').append(kelvin).append(',')
-            appendFixed3(sb, rGain).append(',')
-            appendFixed3(sb, gGain).append(',')
-            appendFixed3(sb, bGain).append(',')
-            appendFixed1(sb, lumaMeanPct).append(',')
-            appendFixed1(sb, p05Pct).append(',')
-            appendFixed1(sb, p95Pct).append(',')
-            appendFixed2(sb, clipPct).append(',')
-            appendFixed2(sb, crushPct).append(',')
-            appendFixed3(sb, shadowLift).append(',')
-            appendFixed3(sb, hiCompress).append(',')
-                .append(faceCount).append(',')
-                .append(if (vhdrRequested) 1 else 0).append(',')
-                .append(vhdrResult).append(',')
-                .append(if (ainrRequested) 1 else 0).append(',')
-                .append(if (gpuHdrNr) 1 else 0).append('\n')
-            bw.write(sb.toString())
+        val sb = csvRow
+        sb.setLength(0)
+        sb.append(t).append(',').append(dt).append(',').append(targetFps).append(',')
+            .append(eisTag).append(',')
+        appendFixed2(sb, zoom).append(',').append(activeLens).append(',')
+            .append(iso).append(',')
+        appendFixed2(sb, shutterMs).append(',')
+        appendFixed2(sb, evPull).append(',').append(kelvin).append(',')
+        appendFixed3(sb, rGain).append(',')
+        appendFixed3(sb, gGain).append(',')
+        appendFixed3(sb, bGain).append(',')
+        appendFixed1(sb, lumaMeanPct).append(',')
+        appendFixed1(sb, p05Pct).append(',')
+        appendFixed1(sb, p95Pct).append(',')
+        appendFixed2(sb, clipPct).append(',')
+        appendFixed2(sb, crushPct).append(',')
+        appendFixed3(sb, shadowLift).append(',')
+        appendFixed3(sb, hiCompress).append(',')
+            .append(faceCount).append(',')
+            .append(if (vhdrRequested) 1 else 0).append(',')
+            .append(vhdrResult).append(',')
+            .append(if (ainrRequested) 1 else 0).append(',')
+            .append(if (gpuHdrNr) 1 else 0).append('\n')
+        val line = sb.toString()
+        ioExecutor.execute {
+            runCatching { writer?.write(line) }
         }
     }
 
@@ -148,13 +163,15 @@ class VideoTelemetry {
         return sb.append(rem)
     }
 
-    @Synchronized
     fun stopCsv() {
-        val bw = writer ?: return
-        writer = null
-        runCatching {
-            bw.flush()
-            bw.close()
+        activeRecording = false
+        ioExecutor.execute {
+            val bw = writer ?: return@execute
+            writer = null
+            runCatching {
+                bw.flush()
+                bw.close()
+            }
         }
     }
 

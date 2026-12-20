@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.util.Log
 import android.util.Range
@@ -35,6 +36,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -122,10 +124,44 @@ class CameraController(context: Context) {
         } else {
             DeviceProfile.current.highFpsVideoMaxWidth
         }
-    private val cameraThread = HandlerThread("CameraBackground").apply { start() }
+
+    /** Physical ID of the Ultra-Wide child behind the primary logical back camera, if any. */
+    val ultraWidePhysicalId: String? by lazy {
+        val backId = lenses.firstOrNull { !it.front && it.key == "main" }?.cameraId ?: return@lazy null
+        lenses.firstOrNull { !it.front && it.cameraId == backId && it.zoomFactor < 0.95f && it.physicalId != null }?.physicalId
+    }
+
+    /**
+     * True when the primary logical back camera can zoom into its optical Ultra-Wide (<1x) sensor
+     * at 60fps (verified 60.0 fps seamless 0.6x <-> 1x on Xiaomi 15T Pro Android 17 / HyperOS 4).
+     */
+    val ultraWide60FpsSupported: Boolean by lazy {
+        val backId = lenses.firstOrNull { !it.front && it.key == "main" }?.cameraId ?: return@lazy false
+        val uwPhysId = ultraWidePhysicalId ?: return@lazy false
+        runCatching {
+            val backChars = cameraManager.getCameraCharacteristics(backId)
+            val range = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                backChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else {
+                null
+            }
+            if (range == null || range.lower >= 0.95f) return@lazy false
+            val uwChars = cameraManager.getCameraCharacteristics(uwPhysId)
+            HardwareCapabilities.probeCamera(uwPhysId, uwChars).max60FpsWidth >= 1280
+        }.getOrDefault(false)
+    }
+
+    private val cameraThread = HandlerThread("CameraBackground", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    val cameraThreadTid: Int
+        get() = cameraThread.threadId
     private val cameraHandler = Handler(cameraThread.looper)
     private val cameraExecutor = Executor { cameraHandler.post(it) }
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val zoomSubmitPending = AtomicBoolean(false)
+    private val coalescedZoomSubmit = Runnable {
+        zoomSubmitPending.set(false)
+        submitPreviewRequest()
+    }
 
     // Cleared from the camera thread when the device is lost, read on the main thread.
     @Volatile
@@ -325,6 +361,7 @@ class CameraController(context: Context) {
         allowVendorVideo: Boolean = true,
         preferPreviewEis: Boolean = false,
         disableHwEis: Boolean = false,
+        maxVideoWidthOverride: Int? = null,
     ): Info {
         streamPhysicalId = if (lensMode) selected.physicalId else null
         // 0x8004 is only the 60 fps vendor mode; skipped when single-lens 60fps uses Device 0 + GPU HDR.
@@ -405,11 +442,13 @@ class CameraController(context: Context) {
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
         val stdFpsSupported = fpsRanges.any { it.upper == videoFps && it.lower == videoFps }
-        val profileMaxW = if (videoFps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
+        val rawProfileMaxW = if (videoFps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
+        val profileMaxW = maxVideoWidthOverride?.let { minOf(it, rawProfileMaxW) } ?: rawProfileMaxW
         // MediaTek Camera2 only lists 1080p at 16.67ms in StreamConfigurationMap; 2K (2560x1440)
-        // and 4K at 60fps with Hardware EIS are unlocked via hfpsMode=1 (availableHfpsEISMaxResolutions).
+        // and 4K at 60fps (and dual physical UW+Main 1080p60) are unlocked via hfpsMode=1.
         val needHfpsForHighRes = video && !vendorSession && videoFps >= HIGH_VIDEO_FPS &&
-            profileMaxW > VIDEO_MAX_WIDTH && hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled) >= profileMaxW
+            (profileMaxW > VIDEO_MAX_WIDTH || maxVideoWidthOverride != null) &&
+            hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled) >= profileMaxW
         val hfpsKey = if (video && !vendorSession && videoFps >= HIGH_VIDEO_FPS && (!stdFpsSupported || needHfpsForHighRes) && !hfpsRefused) {
             hfps60Key(chars)
         } else {
@@ -436,7 +475,9 @@ class CameraController(context: Context) {
         // still lists 33.3ms minFrameDuration for >1080p, so query sizes at 30fps duration for HFPS.
         val videoSize = if (vendorSession) VENDOR_VIDEO_SIZE else {
             val sizeQueryNs = if (hfps60Requested) 1_000_000_000L / DEFAULT_VIDEO_FPS else videoFrameNs
-            val effectiveProfileMaxW = if (fps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
+            val effectiveProfileMaxW = maxVideoWidthOverride?.let {
+                minOf(it, if (fps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH)
+            } ?: if (fps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
             val maxW = if (hfps60Requested) {
                 minOf(hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled), effectiveProfileMaxW)
             } else {
@@ -618,12 +659,17 @@ class CameraController(context: Context) {
     val zoom: Float?
         get() = zoomRatio
 
-    /** Changes zoom in place (no session rebuild); cheap enough to call every animation frame. */
+    /**
+     * Changes zoom in place (no session rebuild). Posts onto [cameraHandler] coalesced at camera
+     * frame cadence so 120/144 Hz UI gestures/animations never block on synchronous Binder IPC.
+     */
     fun setZoom(ratio: Float) {
         val range = info.zoomRange ?: return
         zoomRatio = ratio.coerceIn(range.lower, range.upper)
         // A dual session's zoom is drawn by the GPU; the camera stays at 1x.
-        if (!dualSession) submitPreviewRequest()
+        if (!dualSession && zoomSubmitPending.compareAndSet(false, true)) {
+            cameraHandler.post(coalescedZoomSubmit)
+        }
     }
 
     // (physical id, callback) waiting for the HAL to report that camera as active.
@@ -1083,17 +1129,31 @@ class CameraController(context: Context) {
                     }
                 }
             }
-            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF) {
+            // Throttle face parcel unpacking to ~20 Hz (every 3rd frame) at 60fps and skip sorting
+            // when Video HDR face relighting isn't listening — eliminates 40 JNI allocations/sec.
+            if (faceDetectMode != CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF &&
+                (videoFrameNs > 20_000_000L || total.frameNumber % 3L == 0L)
+            ) {
                 val faces = result.get(CaptureResult.STATISTICS_FACES)
                     ?.takeIf { it.isNotEmpty() }
                     ?: total.get(CaptureResult.STATISTICS_FACES)
                 val count = faces?.size ?: 0
                 telemetry?.faceCount = count
                 val listener = faceListener
-                if (listener != null) {
-                    val primary = faces?.maxByOrNull { it.bounds.width().toLong() * it.bounds.height() }
-                    if (primary != null) {
-                        val b = primary.bounds
+                if (listener != null && (mode != Mode.VIDEO || videoHdrEnabled)) {
+                    var bestFace: android.hardware.camera2.params.Face? = null
+                    var bestArea = -1L
+                    if (faces != null) {
+                        for (f in faces) {
+                            val area = f.bounds.width().toLong() * f.bounds.height()
+                            if (area > bestArea) {
+                                bestArea = area
+                                bestFace = f
+                            }
+                        }
+                    }
+                    if (bestFace != null) {
+                        val b = bestFace.bounds
                         val cx = (b.exactCenterX() / activeArrayWidth).coerceIn(0f, 1f)
                         val cy = (b.exactCenterY() / activeArrayHeight).coerceIn(0f, 1f)
                         val rx = (b.width() * 0.5f / activeArrayWidth).coerceIn(0.03f, 0.5f)
@@ -1133,7 +1193,8 @@ class CameraController(context: Context) {
             }
 
             val now = SystemClock.uptimeMillis()
-            if (now - lastLivePostMs < LIVE_UPDATE_INTERVAL_MS) return
+            val liveInterval = if (mode == Mode.VIDEO) VIDEO_LIVE_UPDATE_INTERVAL_MS else LIVE_UPDATE_INTERVAL_MS
+            if (now - lastLivePostMs < liveInterval) return
             lastLivePostMs = now
 
             val live = LiveValues(
@@ -1513,6 +1574,7 @@ class CameraController(context: Context) {
         private const val AUTO_NR_FAST_BELOW_ISO = 800
         private const val TAG = "zeMaster"
         private const val LIVE_UPDATE_INTERVAL_MS = 150L
+        private const val VIDEO_LIVE_UPDATE_INTERVAL_MS = 320L
         private const val MAX_BRACKET_NS = 125_000_000L
 
         // Hidden logical back camera (physical 2/3/4) the stock camera records video from. With

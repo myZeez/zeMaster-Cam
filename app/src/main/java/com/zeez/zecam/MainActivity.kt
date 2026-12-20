@@ -487,9 +487,9 @@ class MainActivity : AppCompatActivity() {
             prefs.edit { putBoolean(PREF_HLOCK, horizonLockEnabled) }
             if (horizonLockEnabled) {
                 currentZoom = 1f
-                // Horizon Lock is dedicated to the 1x main lens (switches off standalone 0.7x UW too).
+                // Horizon Lock is dedicated to the 1x main lens (switches off 0.6x / 0.7x UW too).
                 val mainLens = camera.lenses.firstOrNull { it.key == "main" }
-                if (mainLens != null && !currentLens.front && currentLens.cameraId != mainLens.cameraId) {
+                if (mainLens != null && !currentLens.front && currentLens != mainLens) {
                     currentLens = mainLens
                     prefs.edit { putString(PREF_LENS, mainLens.key) }
                 }
@@ -497,9 +497,11 @@ class MainActivity : AppCompatActivity() {
             }
             updateModeUi()
             if (cameraStarted && mode == Mode.VIDEO && !currentLens.front) {
-                val alreadySingleMainGpu = (framePipeline is DualZoomPipeline || pipeline != null) &&
+                val mainCamId = camera.lenses.firstOrNull { it.key == "main" }?.cameraId
+                val alreadySingleMainGpu = dualStops.isEmpty() &&
+                    (framePipeline is DualZoomPipeline || pipeline != null) &&
                     (!profile.dualZoomVideo || preferredDualPair == VIDEO_MODE_MAIN_60) &&
-                    currentLens.key == "main"
+                    currentLens.cameraId == mainCamId
                 if (alreadySingleMainGpu) {
                     // Already on single-stream 1x GPU + Hardware EIS: toggle Horizon Lock instantly.
                     val range = if (horizonLockEnabled) android.util.Range(1f, 1f) else baseVideoZoomRange
@@ -584,8 +586,10 @@ class MainActivity : AppCompatActivity() {
             restartCamera(200L)
         }
         val autoRecSec = launchIntent.getIntExtra("zecam_auto_record_sec", 0)
+        val testUwSwitch = launchIntent.getBooleanExtra("zecam_test_uw_switch", false)
         if (autoRecSec in 1..30) {
             launchIntent.removeExtra("zecam_auto_record_sec")
+            launchIntent.removeExtra("zecam_test_uw_switch")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
                 setShowWhenLocked(true)
                 setTurnScreenOn(true)
@@ -598,7 +602,25 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (mode == Mode.VIDEO && videoRecorder?.isRecording != true && cameraStarted) {
                     toggleRecording()
-                    delay(autoRecSec * 1000L)
+                    if (testUwSwitch && autoRecSec >= 5) {
+                        delay(1400L)
+                        // Smoothly animate 1.0x -> 0.6x over 450ms, hold 1.6s, then animate 0.6x -> 1.0x over 550ms
+                        val uwStop = baseVideoZoomRange?.lower ?: 0.6f
+                        for (i in 1..15) {
+                            val t = i / 15f
+                            applyZoom(1.0f + (uwStop - 1.0f) * t)
+                            delay(30L)
+                        }
+                        delay(1600L)
+                        for (i in 1..18) {
+                            val t = i / 18f
+                            applyZoom(uwStop + (1.0f - uwStop) * t)
+                            delay(30L)
+                        }
+                        delay(1000L)
+                    } else {
+                        delay(autoRecSec * 1000L)
+                    }
                     if (videoRecorder?.isRecording == true) stopRecording()
                 }
             }
@@ -716,6 +738,17 @@ class MainActivity : AppCompatActivity() {
     private fun prepareZoom(from: Float, to: Float, start: (minDurationMs: Long) -> Unit) {
         pendingPairSwitch = null
         if (framePipeline !is DualZoomPipeline || dualStops.size < 3) {
+            // Single-stream logical 60fps HDR (1x -> 0.6x Ultra-Wide): wake physical UW sensor
+            // right below 1.0x (~0.985x) while 1x keeps streaming 60.0 fps, holding zoomCeiling so
+            // the S-curve animation's first frames never send zoom back to >= 1.0x.
+            val uwPhysId = camera.ultraWidePhysicalId
+            if (dualStops.isEmpty() && uwPhysId != null && from >= 0.99f && to < 0.95f) {
+                zoomCeiling = SINGLE_60_UW_WAKE_ZOOM
+                camera.prepareLens(uwPhysId, SINGLE_60_UW_WAKE_ZOOM, SINGLE_60_UW_WAKE_TIMEOUT_MS) {
+                    start(0L)
+                }
+                return
+            }
             start(0L)
             return
         }
@@ -1173,7 +1206,9 @@ class MainActivity : AppCompatActivity() {
         val can60Hdr = supportsVideo60Hdr()
         binding.fpsToggle.visibility =
             if (video && !currentLens.front && (profile.dualZoomVideo || can60Hdr)) View.VISIBLE else View.GONE
-        val is2k60 = camera.effectiveHighFpsMaxWidth() >= 2560 && !camera.hfpsRefused
+        val isDual60 = profile.dualZoomVideo && !horizonLockEnabled && !dualRefused &&
+            camera.ultraWide60FpsSupported && !camera.hfpsRefused
+        val is2k60 = !isDual60 && camera.effectiveHighFpsMaxWidth() >= 2560 && !camera.hfpsRefused
         binding.fpsToggle.setText(
             when (preferredDualPair) {
                 VIDEO_MODE_MAIN_60 -> when {
@@ -1200,6 +1235,35 @@ class MainActivity : AppCompatActivity() {
         binding.shutterButton.setBackgroundResource(
             if (video) R.drawable.record_button else R.drawable.shutter_button
         )
+        applyOptimalDisplayRefreshRate()
+    }
+
+    /**
+     * Locks display refresh rate in Video mode to an exact integer multiple of 30/60 fps (120 Hz
+     * if available at current physical resolution, else 60 Hz) so HyperOS 4 AdaptiveSync never
+     * runs at 144 Hz (2.4x pulldown judder) or drops to 90 Hz (1.5x pulldown judder after 3s idle).
+     */
+    private fun applyOptimalDisplayRefreshRate() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        runCatching {
+            val disp = display ?: return
+            val cur = disp.mode
+            val attrs = window.attributes
+            val targetId = if (mode == Mode.VIDEO) {
+                val sameRes = disp.supportedModes.filter {
+                    it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight
+                }
+                val mode120 = sameRes.firstOrNull { kotlin.math.abs(it.refreshRate - 120f) < 1.2f }
+                val mode60 = sameRes.firstOrNull { kotlin.math.abs(it.refreshRate - 60f) < 1.2f }
+                (mode120 ?: mode60)?.modeId ?: 0
+            } else {
+                0
+            }
+            if (attrs.preferredDisplayModeId != targetId) {
+                attrs.preferredDisplayModeId = targetId
+                window.attributes = attrs
+            }
+        }
     }
 
     private fun startCameraIfReady() {
@@ -1218,24 +1282,32 @@ class MainActivity : AppCompatActivity() {
                 val wantLiteGpu = profile.lightweightGpuOnly && profile.gpuVideoPipeline &&
                     mode == Mode.VIDEO && !currentLens.front &&
                     (videoHdrEnabled || wantHlock || wantSwGyroForNoHwEis)
-                if ((wantHlock || want60) && !currentLens.front && currentLens.key != "main") {
+                val allowUwIn60 = want60 && !wantHlock && camera.ultraWide60FpsSupported && !camera.hfpsRefused
+                // Simultaneous Dual Physical Stream (0.6x UW + 1x Main) at 60fps!
+                // Both sensors stream together at 1080p60 so OpenCV phaseCorrelate continuously
+                // centers 0.6x onto 1x with calibrated scale & color match and smooth 0.80x..0.90x blend.
+                val wantDual60 = allowUwIn60 && profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused
+                if ((wantHlock || (want60 && !allowUwIn60)) && !currentLens.front && currentLens.key != "main") {
+                    camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
+                } else if (allowUwIn60 && !currentLens.front && currentLens.zoomFactor > 1.05f) {
+                    // 5x Tele belongs to 30p dual-zoom; reset 5x to 1x while preserving 0.6x or 1x in 60p HDR.
                     camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
                 }
                 val wantMainDefault60 = profile.mainVideoTargetFps >= CameraController.HIGH_VIDEO_FPS &&
                     mode == Mode.VIDEO && !currentLens.front && currentLens.key == "main"
                 // 30fps multi-lens video uses LensBlendPipeline (Hardware PREVIEW_STABILIZATION +
                 // optical-center alignment + smooth crossfade + Smart HDR + Horizon Lock), while
-                // 60fps / lightweight profiles use DualZoomPipeline single-stream.
+                // 60fps / lightweight profiles use DualZoomPipeline.
                 val wantBlend30 = !profile.dualZoomVideo && !profile.lightweightGpuOnly &&
                     profile.gpuVideoPipeline && mode == Mode.VIDEO && !currentLens.front && !want60
-                val wantSingleMain = want60 || wantLiteGpu || (wantHlock && !wantBlend30)
+                val wantSingleMain = (want60 && !wantDual60) || wantLiteGpu || (wantHlock && !wantBlend30)
                 val reqFps = if (want60 || wantMainDefault60) CameraController.HIGH_VIDEO_FPS else CameraController.DEFAULT_VIDEO_FPS
                 val willUseGpuVideo = mode == Mode.VIDEO && !currentLens.front && profile.gpuVideoPipeline &&
-                    (wantSingleMain || wantBlend30 || (profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused))
+                    (wantSingleMain || wantDual60 || wantBlend30 || (profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused))
                 // On Xiaomi/MediaTek public Camera2 (SESSION_REGULAR), Hardware PREVIEW_STABILIZATION
                 // is disabled by MiCameraCustomize (.EIS=0, factor=100) for non-whitelisted apps.
                 // Bypass dead HAL EIS whenever our GPU video pipeline runs so our critically-damped
-                // 400 Hz 3D Quaternion + Per-Scanline Homography GyroStabilizer stabilizes 2K60 HDR,
+                // 400 Hz 3D Quaternion + Per-Scanline Homography GyroStabilizer stabilizes 60p HDR,
                 // 30p Dual-Lens, and 360-deg Horizon Lock with Hall-locked OIS=OFF (1:1 IMU sync).
                 val info = camera.select(
                     currentLens,
@@ -1246,6 +1318,7 @@ class MainActivity : AppCompatActivity() {
                     allowVendorVideo = !want60,
                     preferPreviewEis = !willUseGpuVideo && mode == Mode.VIDEO && !profile.dualZoomVideo,
                     disableHwEis = willUseGpuVideo,
+                    maxVideoWidthOverride = if (wantDual60) CameraController.VIDEO_MAX_WIDTH else null,
                 )
                 updateModeUi()
                 controlsPanel.bind(camera.capabilities)
@@ -1255,16 +1328,18 @@ class MainActivity : AppCompatActivity() {
 
                 // Note: MediaTek's public Camera2 HLG10 HAL on Xiaomi 15T Pro outputs SDR-gamma
                 // pixels mistagged as BT.2020 HLG (causing crushed black shadows, blown highlights,
-                // and neon blue in Gallery). Route 2K HDR60 through our calibrated Rec.709 GPU
+                // and neon blue in Gallery). Route HDR60 through our calibrated Rec.709 GPU
                 // pipeline instead (100% consistent Preview = Gallery = Instagram, with live TONE tuning).
                 val wantHlg10 = false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     window.colorMode = if (wantHlg10) ActivityInfo.COLOR_MODE_HDR else ActivityInfo.COLOR_MODE_DEFAULT
                 }
-                val stops = if (info.zoomRange != null) lensStops() else emptyList()
+                val allStops = if (info.zoomRange != null) lensStops() else emptyList()
+                // In 60fps dual mode, stream only [0.6x UW, 1x Main] (both support native 60fps).
+                val stops = if (wantDual60) allStops.take(2) else allStops
                 val dual = profile.dualZoomVideo && DUAL_ZOOM_ENABLED && !dualRefused && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && !wantSingleMain && !info.vendorVideo &&
-                    info.videoFps == CameraController.DEFAULT_VIDEO_FPS && stops.size >= 2
+                    (wantDual60 || info.videoFps == CameraController.DEFAULT_VIDEO_FPS) && stops.size >= 2
                 if (!dual) dualStops = emptyList()
                 val singleMainPipeline = profile.gpuVideoPipeline && wantSingleMain && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && info.zoomRange != null
@@ -1276,9 +1351,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 val rawZoomRange = info.zoomRange?.let { range ->
                     when {
+                        dual && wantDual60 -> android.util.Range(stops.first().first, minOf(range.upper, SINGLE_60_MAX_ZOOM))
                         dual -> range
                         (singleMainPipeline || wantHlg10) && want60 -> {
-                            android.util.Range(1f, minOf(range.upper, SINGLE_60_MAX_ZOOM))
+                            val min60 = if (allowUwIn60) range.lower else 1f
+                            android.util.Range(min60, minOf(range.upper, SINGLE_60_MAX_ZOOM))
                         }
                         else -> range
                     }
@@ -1375,6 +1452,8 @@ class MainActivity : AppCompatActivity() {
                             sensorOrientation,
                             stops.map { it.first },
                             targetFps = info.videoFps,
+                            appContext = applicationContext,
+                            cameraTid = camera.cameraThreadTid,
                             telemetry = telemetry,
                             gyroStabilizer = gyroStabilizer,
                             onHdrEvRequest = camera::setHdrAutoEvStops,
@@ -1403,6 +1482,7 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             1f
                         }
+                        val minSingleZoom = rawZoomRange?.lower ?: singleBaseStop
                         val zoomer = DualZoomPipeline(
                             info.videoSize,
                             info.videoSize,
@@ -1412,6 +1492,9 @@ class MainActivity : AppCompatActivity() {
                             forceFastTnr = profile.lightweightGpuOnly,
                             hlg10Input = useHlg10Pipeline,
                             singleHasOis = info.stabilization.optical,
+                            minZoom = minSingleZoom,
+                            appContext = applicationContext,
+                            cameraTid = camera.cameraThreadTid,
                             telemetry = telemetry,
                             gyroStabilizer = gyroStabilizer,
                             onHdrEvRequest = camera::setHdrAutoEvStops,
@@ -2026,9 +2109,13 @@ class MainActivity : AppCompatActivity() {
         val start = SystemClock.elapsedRealtime()
         binding.recordTime.visibility = View.VISIBLE
         timerJob = lifecycleScope.launch {
+            var lastSec = -1L
             while (isActive) {
                 val seconds = (SystemClock.elapsedRealtime() - start) / 1000
-                binding.recordTime.text = getString(R.string.record_time, seconds / 60, seconds % 60)
+                if (seconds != lastSec) {
+                    lastSec = seconds
+                    binding.recordTime.text = getString(R.string.record_time, seconds / 60, seconds % 60)
+                }
                 delay(250)
             }
         }
@@ -2061,6 +2148,8 @@ class MainActivity : AppCompatActivity() {
         const val VIDEO_MODE_MAIN_TELE = 1
         const val VIDEO_MODE_MAIN_60 = 2
         const val SINGLE_60_MAX_ZOOM = 4f
+        const val SINGLE_60_UW_WAKE_ZOOM = 0.985f
+        const val SINGLE_60_UW_WAKE_TIMEOUT_MS = 260L
         const val MFNR_FRAMES = 6
         // Keeps each handheld frame sharp; brighter scenes simply use their metered shutter.
         const val MFNR_MAX_SHUTTER_NS = 33_333_333L

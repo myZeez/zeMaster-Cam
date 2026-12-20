@@ -1,10 +1,12 @@
 package com.zeez.zecam.gl
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
 import android.opengl.GLUtils
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
@@ -20,6 +22,7 @@ import org.opencv.core.Mat
 import org.opencv.imgproc.Imgproc
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,11 +61,19 @@ class DualZoomPipeline(
     private val forceFastTnr: Boolean = false,
     private val hlg10Input: Boolean = false,
     private val singleHasOis: Boolean = true,
+    private val minZoom: Float = stops.first(),
+    private val appContext: Context? = null,
+    cameraTid: Int = -1,
     private val telemetry: VideoTelemetry? = null,
     private val gyroStabilizer: GyroStabilizer? = null,
     private val onHdrEvRequest: ((Float) -> Unit)? = null,
 ) : FramePipeline {
     private val isDual = stops.size >= 2
+    private val adpf = AdpfHintController(appContext, targetFps, cameraTid)
+    private var alignPbo = 0
+    // At 60fps dual-stream (0.6x + 1x), MediaTek ISP 3DNR + final-pass balancedVideoEnhance handle
+    // denoise cleanly without an extra full-res TNR FBO pass, keeping every frame well under 16.6ms.
+    private val useTnrPass = isDual && targetFps < 60 && !forceFastTnr
     private val encodeIntervalNs = 1_000_000_000L / targetFps.coerceAtLeast(1)
     private val encodeSlackNs = if (targetFps >= 60) 3_000_000L else 6_000_000L
     private val stallNs = if (targetFps >= 60) 24_000_000L else 45_000_000L
@@ -331,7 +342,7 @@ class DualZoomPipeline(
         uTeleMixLoc = GLES30.glGetUniformLocation(compositeProgram, "uTeleMix")
         uOutLoc = GLES30.glGetUniformLocation(compositeProgram, "uOut")
 
-        if (!directOesMode) {
+        if (useTnrPass) {
             hdrTnrProgram = glProgram(QUAD_VERTEX, HDR_TNR_FRAGMENT)
             hdrAPosLoc = GLES30.glGetAttribLocation(hdrTnrProgram, "aPos")
             hdrUCurLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uCur")
@@ -374,10 +385,10 @@ class DualZoomPipeline(
         blitUHlgInputLoc = GLES30.glGetUniformLocation(blitProgram, "uHlgInput")
 
         if (isDual) compTarget.allocate(uprightOutputSize)
-        if (!directOesMode) tnrTargets.forEach { it.allocate(uprightOutputSize) }
+        if (useTnrPass) tnrTargets.forEach { it.allocate(uprightOutputSize) }
         illumA.allocate(ILLUM_SIZE)
         illumB.allocate(ILLUM_SIZE)
-        if (!directOesMode) lumaSmall.allocate(SMALL)
+        if (useTnrPass) lumaSmall.allocate(SMALL)
         hudTexture = IntArray(1).also { GLES30.glGenTextures(1, it, 0) }[0]
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, hudTexture)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -390,6 +401,14 @@ class DualZoomPipeline(
         if (isDual) {
             refSmall.allocate(SMALL)
             teleSmall.allocate(SMALL)
+            val pboBuf = IntArray(1)
+            GLES30.glGenBuffers(1, pboBuf, 0)
+            alignPbo = pboBuf[0]
+            if (alignPbo != 0) {
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, alignPbo)
+                GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, SMALL_W * SMALL_H * 4, null, GLES30.GL_STREAM_READ)
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            }
             runCatching {
                 OpenCv.ensureLoaded()
                 refMat = Mat(SMALL_H, SMALL_W, CvType.CV_32F)
@@ -398,10 +417,28 @@ class DualZoomPipeline(
                 window = Mat().also { Imgproc.createHanningWindow(it, org.opencv.core.Size(SMALL_W.toDouble(), SMALL_H.toDouble()), CvType.CV_32F) }
             }.onFailure { Log.w(TAG, "No tele alignment", it) }
         }
+        applySurfaceFrameRate(preview)
         previewEgl = egl.createWindowSurface(preview)
         previewSize = size
         egl.makeCurrent(previewEgl!!)
         egl.disableSwapInterval()
+        adpf.startOnRenderThread(appContext)
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                surface.setFrameRate(
+                    targetFps.toFloat(),
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                )
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                surface.setFrameRate(targetFps.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            }
+        }
     }
 
     override fun setDisplayZoom(zoom: Float) {
@@ -509,6 +546,7 @@ class DualZoomPipeline(
     }
 
     override fun startEncoding(encoder: Surface) = onGl {
+        applySurfaceFrameRate(encoder)
         encoderEgl = egl.createWindowSurface(encoder)
         egl.makeCurrent(encoderEgl!!)
         egl.disableSwapInterval()
@@ -549,6 +587,11 @@ class DualZoomPipeline(
                     GLES30.glDeleteTextures(1, intArrayOf(hudTexture), 0)
                     hudTexture = 0
                 }
+                if (alignPbo != 0) {
+                    GLES30.glDeleteBuffers(1, intArrayOf(alignPbo), 0)
+                    alignPbo = 0
+                }
+                adpf.release()
                 listOfNotNull(refMat, teleMat, scaledMat, window).forEach { it.release() }
                 copyProgram?.release()
                 copyProgram = null
@@ -625,9 +668,14 @@ class DualZoomPipeline(
         val curZoom = displayZoom ?: stops[pair]
         val a = alignments[pair]
         // Freeze position alignment once settled on 5x tele (zero "kedut-kedut"), while keeping
-        // alignment fresh on 1x (where wShift is 0 so updates are invisible) right before zooming in.
+        // alignment fresh on 1x / 0.6x at a calm cadence once locked (fast 6-frame cadence until locked).
         val settledOnTele = pair >= mainIndex && curZoom >= teleStop * switchStart
-        val alignPeriod = if (pair >= mainIndex) ALIGN_EVERY_FRAMES_MAIN else ALIGN_EVERY_FRAMES_UW
+        val alignPeriod = when {
+            !a.aligned || a.needsRefresh -> ALIGN_EVERY_FRAMES_FAST
+            targetFps >= 60 -> ALIGN_EVERY_FRAMES_60
+            pair >= mainIndex -> ALIGN_EVERY_FRAMES_MAIN
+            else -> ALIGN_EVERY_FRAMES_UW
+        }
         val allowPeriodicAlign = zoomSteady && !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
         if (live && (!a.aligned || a.needsRefresh || allowPeriodicAlign)) {
             measureAlignment()
@@ -693,7 +741,7 @@ class DualZoomPipeline(
             teleTex = inputs[rPair + 1].upright.texture
         } else {
             rPair = 0
-            zoom = rawZoom.coerceAtLeast(stops[0])
+            zoom = rawZoom.coerceAtLeast(minZoom)
             renderedZoom = displayZoom ?: 0f
             params = renderLayers.apply {
                 wideK = 1f
@@ -729,7 +777,8 @@ class DualZoomPipeline(
                 else -> activeTs
             }
         }
-        val gyroZoom = if (!isDual) zoom * stops[0] else zoom
+        val effective1xZoom = zoom * stops[0]
+        val gyroZoom = if (!isDual) effective1xZoom else zoom
         if (gyro != null) {
             gyro.sampleHomography(
                 frameTimestampNs = frameTs,
@@ -749,8 +798,8 @@ class DualZoomPipeline(
         val faceTargetW = if (targetFaceDetected) 1f else 0f
         smoothFaceWeight += (faceTargetW - smoothFaceWeight) * 0.12f
         if (targetFaceDetected) {
-            // Map 1x sensor face UV to current zoom framing if zoomed digitally.
-            val k = if (!isDual) (1f / zoom.coerceAtLeast(1f)) else if (params.teleMix >= 0.5f) params.teleK else params.wideK
+            val singleBase = if (effective1xZoom < 0.98f) (minZoom * stops[0]).coerceAtLeast(0.45f) else stops[0]
+            val k = if (!isDual) (singleBase / effective1xZoom.coerceAtLeast(singleBase)) else if (params.teleMix >= 0.5f) params.teleK else params.wideK
             val mappedU = (0.5f + (targetFaceU - 0.5f) / k).coerceIn(0f, 1f)
             val mappedV = (0.5f + (targetFaceV - 0.5f) / k).coerceIn(0f, 1f)
             val mappedRu = (targetFaceRu / k).coerceIn(0.08f, 0.55f)
@@ -761,18 +810,23 @@ class DualZoomPipeline(
             smoothFaceRv += (mappedRv - smoothFaceRv) * 0.18f
         }
         telemetry?.let {
-            it.zoom = zoom
-            it.activeLens = if (!isDual) "${stops[0]}x" else if (params.teleMix >= 0.5f) "${stops[rPair + 1]}x" else "${stops[rPair]}x"
+            it.zoom = if (!isDual) effective1xZoom else zoom
+            it.activeLens = if (!isDual) {
+                if (effective1xZoom < 0.98f) String.format(Locale.US, "%.1fx", minZoom * stops[0]) else "${stops[0]}x"
+            } else if (params.teleMix >= 0.5f) {
+                "${stops[rPair + 1]}x"
+            } else {
+                "${stops[rPair]}x"
+            }
         }
 
-        val activeStop = if (!isDual) {
-            stops[0]
-        } else if (params.teleMix >= 0.5f) {
-            stops[rPair + 1]
+        lastDigitalCrop = if (!isDual) {
+            val singleOpticalBase = if (effective1xZoom < 0.98f) (minZoom * stops[0]).coerceAtLeast(0.45f) else stops[0]
+            (effective1xZoom / singleOpticalBase.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
         } else {
-            stops[rPair]
+            val activeStop = if (params.teleMix >= 0.5f) stops[rPair + 1] else stops[rPair]
+            (zoom / activeStop.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
         }
-        lastDigitalCrop = (zoom / activeStop.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
 
         val usePost = hdrNrEnabled
         val useAi = aiEnhanceEnabled
@@ -824,7 +878,7 @@ class DualZoomPipeline(
                     updateToneFromExposureMeta()
                 }
 
-                if (usePost) {
+                if (usePost && useTnrPass) {
                     // Pass 2: variance-clamped temporal + spatial NR (30fps dual-lens mode).
                     val prevTarget = tnrTargets[tnrIndex]
                     val nextIndex = 1 - tnrIndex
@@ -883,6 +937,9 @@ class DualZoomPipeline(
         }
         lastOutNs = outNs
         lastOutWallNs = now
+        if (fromCamera) {
+            adpf.reportWorkDuration(System.nanoTime() - now)
+        }
     }
 
     private fun runHdrTnrPass(curTex: Int, prevTex: Int, hasPrev: Boolean) {
@@ -1219,13 +1276,14 @@ class DualZoomPipeline(
         val rWideStop = stops[rPair]
         val rTeleStop = stops[rPair + 1]
         val switchStart = switchStartFor(rPair)
+        val switchEnd = if (rPair < mainIndex) SWITCH_END_UW else 1f
         val alignFrom = rWideStop * (rTeleStop / rWideStop).pow(ALIGN_FROM_FRACTION)
         val toward = if (a.aligned) smootherstep(((zoom - alignFrom) / (rTeleStop * switchStart - alignFrom)).coerceIn(0f, 1f)) else 0f
         // Wait for alignment before fading in Tele unless already at >= 99% of teleStop (prevents
         // unaligned Tele popping in at (0,0) and snapping sideways 200 ms later).
         val teleReady = hasFreshFrame[rPair + 1] && (a.aligned || zoom >= rTeleStop * 0.99f)
         val baseMix = if (teleReady) {
-            smootherstep(((zoom - rTeleStop * switchStart) / (rTeleStop * (1f - switchStart))).coerceIn(0f, 1f))
+            smootherstep(((zoom - rTeleStop * switchStart) / (rTeleStop * (switchEnd - switchStart))).coerceIn(0f, 1f))
         } else {
             0f
         }
@@ -1549,10 +1607,27 @@ class DualZoomPipeline(
     private fun captureSmall(target: GlTarget, layers: Layers, dst: ByteArray, wideTex: Int, teleTex: Int) {
         target.bind()
         composite(SMALL, IDENTITY_MAT3, layers, wideTex, teleTex)
-        readback.clear()
-        GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readback)
+        val byteLen = SMALL_W * SMALL_H * 4
+        var copiedViaPbo = false
+        if (alignPbo != 0) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, alignPbo)
+            GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+            val mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, byteLen, GLES30.GL_MAP_READ_BIT) as? ByteBuffer
+            if (mapped != null) {
+                mapped.order(ByteOrder.nativeOrder())
+                mapped.position(0)
+                mapped.get(dst)
+                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+                copiedViaPbo = true
+            }
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        }
+        if (!copiedViaPbo) {
+            readback.clear()
+            GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readback)
+            readback.get(dst)
+        }
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-        readback.get(dst)
     }
 
     private fun extractLumaAndMeans(src: ByteArray, into: Mat, outMeans: FloatArray) {
@@ -1604,8 +1679,10 @@ class DualZoomPipeline(
         const val LATE_WIDE_GLIDE_NS = 240_000_000L
         // Alignment: how often (wide frames), on what, how much each new measurement counts, and
         // when one is trusted. 96x160 is 3.75x lighter than 180x320 while phaseCorrelate stays sub-pixel.
-        const val ALIGN_EVERY_FRAMES_MAIN = 6L
-        const val ALIGN_EVERY_FRAMES_UW = 16L
+        const val ALIGN_EVERY_FRAMES_FAST = 6L
+        const val ALIGN_EVERY_FRAMES_MAIN = 24L
+        const val ALIGN_EVERY_FRAMES_UW = 24L
+        const val ALIGN_EVERY_FRAMES_60 = 45L
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 12L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -1629,10 +1706,13 @@ class DualZoomPipeline(
         const val MAX_ANCHOR_SHIFT = 0.18f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
-        // Smooth dual-stream crossfade windows: 0.80x..1.0x (UW <-> Main) and 4.00x..5.0x (Main <-> Tele)
-        // with quintic smootherstep so 1x <-> 5x transitions glide cleanly with zero snap/jerk.
+        // Smooth dual-stream crossfade windows:
+        //  - UW <-> Main: starts smooth feathered blend at 0.80x, completes handoff by 0.90x (and
+        //    feathers outer border seamlessly through 1.00x so 0.6x <-> 1.0x feels like one lens).
+        //  - Main <-> Tele: 4.00x..5.00x quintic smootherstep.
         const val ALIGN_FROM_FRACTION = 0.12f
         const val SWITCH_START_UW = 0.80f
+        const val SWITCH_END_UW = 0.90f
         const val SWITCH_START_TELE = 0.80f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele
@@ -1658,8 +1738,10 @@ void main() {
     if (uTeleMix > 0.0) {
         vec2 teleUv = 0.5 + (uv - 0.5) * uTeleK + uTeleShift;
         vec2 d = min(teleUv, 1.0 - teleUv);
-        // Crisp soft edge feather (0.10 -> 0.004) so the sharper tele melts invisibly into wide.
-        float feather = mix(0.10, 0.004, uTeleMix);
+        // Keep edge feather wide & silky whenever 1x's edge is still inside the frame (uTeleK > 1.0,
+        // e.g. 0.80x..0.99x) so the centered 1x frame melts invisibly into the aligned 0.6x border.
+        float edgeVisible = clamp((uTeleK - 1.0) * 6.0, 0.0, 1.0);
+        float feather = max(mix(0.12, 0.004, uTeleMix), edgeVisible * 0.085);
         float cover = (uTeleMix >= 0.999 && uTeleK <= 1.001) ? 1.0 : smoothstep(0.0, feather, min(d.x, d.y));
         vec3 tc = texture(uTele, clamp(teleUv, 0.0, 1.0)).rgb * uTeleGain;
         c = mix(c, tc, uTeleMix * cover);

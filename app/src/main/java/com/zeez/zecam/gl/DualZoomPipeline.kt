@@ -1484,15 +1484,18 @@ class DualZoomPipeline(
         } else {
             baseMix
         }
-        // Silky time-damped crossfade alpha: prevents 3-frame abrupt snaps during fast lens taps
-        // while keeping full responsiveness (tau = 42ms -> smooth ~160ms melt across 0.80x..0.92x).
+        // Silky time-damped crossfade alpha:
+        //  - 30fps untouched (68ms);
+        //  - 60fps uses a crisp symmetric 28ms tau so 0.6x -> 1x finishes cleanly right as zoom
+        //    lands at 1.00x, matching the silky smoothness of 1x -> 0.6x with zero trailing snap.
         val dtMixSec = if (lastMixWallNs == 0L) 0.016f else ((nowNs - lastMixWallNs) * 1e-9f).coerceIn(0.001f, 0.06f)
         lastMixWallNs = nowNs
         val teleMix = if (smoothTeleMix < 0f) {
             smoothTeleMix = rawTeleMix
             rawTeleMix
         } else {
-            val mixAlpha = 1f - exp(-dtMixSec / TELE_MIX_TAU_SEC)
+            val tau = if (targetFps >= 60) TELE_MIX_TAU_SEC_60 else TELE_MIX_TAU_SEC
+            val mixAlpha = 1f - exp(-dtMixSec / tau)
             smoothTeleMix += (rawTeleMix - smoothTeleMix) * mixAlpha
             if (abs(rawTeleMix - smoothTeleMix) < 0.003f) smoothTeleMix = rawTeleMix
             smoothTeleMix.coerceIn(0f, 1f)
@@ -1898,6 +1901,7 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_UW = 10L
         const val ALIGN_EVERY_FRAMES_60 = 15L
         const val TELE_MIX_TAU_SEC = 0.068f
+        const val TELE_MIX_TAU_SEC_60 = 0.028f
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 12L
         const val TONE_SMOOTH_ALPHA = 0.030f

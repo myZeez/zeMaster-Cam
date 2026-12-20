@@ -56,25 +56,6 @@ data class DeviceProfile(
             val model = Build.MODEL.uppercase()
             val hardware = Build.HARDWARE.lowercase()
             return when {
-                device.startsWith("klimt") || model == "2506BPN68G" -> DeviceProfile(
-                    id = Id.XIAOMI_15T_PRO,
-                    displayName = "Xiaomi 15T Pro",
-                    // Flexible dual physical streams (0.6x+1x <-> 1x+5x) across full 0.6x-10x at 30fps
-                    // with 200 Hz zero-lag Gyro EIS, plus single-stream 1x HDR 60p with HW EIS.
-                    dualZoomVideo = true,
-                    video60HdrMode = true,
-                    mainVideoTargetFps = 30,
-                    // True 2K QHD (2560x1440) @ 60fps HDR with Hardware PREVIEW_STABILIZATION EIS
-                    // (advertised up to 3840x2160@60fps in MediaTek availableHfpsEISMaxResolutions).
-                    highFpsVideoMaxWidth = 2560,
-                    gpuVideoPipeline = true,
-                    lightweightGpuOnly = false,
-                    horizonLockSupported = true,
-                    extraBackCameraIds = emptyList(),
-                    noHwEisCameraIds = emptySet(),
-                    minAuxSensorWidth = 0,
-                    defaultRawEnabled = true,
-                )
                 device.startsWith("malachite") || model == "24090RA29G" || hardware.contains("mt6878") -> DeviceProfile(
                     id = Id.REDMI_NOTE_14_PRO_5G,
                     displayName = "Redmi Note 14 Pro 5G",
@@ -92,6 +73,8 @@ data class DeviceProfile(
                     defaultRawEnabled = false,
                 )
                 else -> DeviceProfile(
+                    // Unified Hardware-Adaptive UNIVERSAL profile (used on Xiaomi 15T Pro and all
+                    // other Android flagships/midrange/entry devices via runtime HardwareCapabilities).
                     id = Id.UNIVERSAL,
                     displayName = "${Build.MANUFACTURER} ${Build.MODEL}",
                     dualZoomVideo = false,

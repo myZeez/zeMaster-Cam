@@ -5,7 +5,9 @@ import android.annotation.SuppressLint
 import android.graphics.Typeface
 import android.util.Range
 import android.view.Choreographer
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
@@ -48,6 +50,8 @@ class ZoomControl(
     private val onUserZoom: () -> Unit = {},
     /** A zoom a preset animation from one zoom to another should stop at on the way, if any. */
     private val waypoint: (from: Float, to: Float) -> Float? = { _, _ -> null },
+    /** Single-tap on the viewfinder (non-pinch) for Tap-to-Focus + metering. */
+    private val onTap: ((x: Float, y: Float, viewW: Int, viewH: Int) -> Unit)? = null,
 ) {
     private data class FocalStop(
         val label: String,
@@ -95,8 +99,25 @@ class ZoomControl(
         },
     )
 
+    private val tapDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (!scaleDetector.isInProgress && viewfinder.width > 0 && viewfinder.height > 0) {
+                    onTap?.invoke(e.x, e.y, viewfinder.width, viewfinder.height)
+                    return true
+                }
+                return false
+            }
+        },
+    )
+
     init {
-        viewfinder.setOnTouchListener { _, event -> scaleDetector.onTouchEvent(event); true }
+        viewfinder.setOnTouchListener { _, event ->
+            scaleDetector.onTouchEvent(event)
+            if (event.pointerCount <= 1) tapDetector.onTouchEvent(event)
+            true
+        }
 
         row.dragListener = object : ZoomDialRow.DragListener {
             private var startZoom = 1f

@@ -204,12 +204,16 @@ class MainActivity : AppCompatActivity() {
             controlsPanel.onLiveValues(values)
         }
 
-        // Keep composition grid aligned 1:1 with the viewfinder's exact captured aspect ratio.
+        // Keep composition grid & Tap-to-Focus overlay aligned 1:1 with the viewfinder frame.
         val alignGrid = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             if (v.visibility == View.VISIBLE && v.width > 0 && v.height > 0 &&
                 (binding.gridOverlay.layoutParams.width != v.width || binding.gridOverlay.layoutParams.height != v.height)
             ) {
                 binding.gridOverlay.updateLayoutParams {
+                    width = v.width
+                    height = v.height
+                }
+                binding.focusRing.updateLayoutParams {
                     width = v.width
                     height = v.height
                 }
@@ -458,7 +462,7 @@ class MainActivity : AppCompatActivity() {
             currentZoom = 1f
             updateModeUi()
             // MediaTek HAL needs a brief rest after closing Device 0 before reconfiguring streams.
-            val restMs = if (profile.dualZoomVideo && preferredDualPair != VIDEO_MODE_MAIN_60) {
+            val restMs = if (effectiveDualZoomVideo() && preferredDualPair != VIDEO_MODE_MAIN_60) {
                 PHOTO_TO_VIDEO_REST_MS
             } else {
                 200L
@@ -500,7 +504,7 @@ class MainActivity : AppCompatActivity() {
                 val mainCamId = camera.lenses.firstOrNull { it.key == "main" }?.cameraId
                 val alreadySingleMainGpu = dualStops.isEmpty() &&
                     (framePipeline is DualZoomPipeline || pipeline != null) &&
-                    (!profile.dualZoomVideo || preferredDualPair == VIDEO_MODE_MAIN_60) &&
+                    (!effectiveDualZoomVideo() || preferredDualPair == VIDEO_MODE_MAIN_60) &&
                     currentLens.cameraId == mainCamId
                 if (alreadySingleMainGpu) {
                     // Already on single-stream 1x GPU + Hardware EIS: toggle Horizon Lock instantly.
@@ -514,7 +518,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     applyStabilizerMode()
                 } else {
-                    val restMs = if (profile.dualZoomVideo) {
+                    val restMs = if (effectiveDualZoomVideo()) {
                         if (horizonLockEnabled) 250L else PHOTO_TO_VIDEO_REST_MS
                     } else {
                         0L
@@ -540,6 +544,7 @@ class MainActivity : AppCompatActivity() {
             prepareZoom = ::prepareZoom,
             onUserZoom = ::endZoomAssist,
             waypoint = ::zoomWaypoint,
+            onTap = ::onTapToFocus,
         )
 
         handleLaunchIntent(intent, fromCreate = true)
@@ -959,7 +964,7 @@ class MainActivity : AppCompatActivity() {
         updateModeUi()
         // MediaTek dual-physical-stream devices (e.g. Xiaomi 15T Pro) need a brief rest after
         // closing a logical photo session; lightweight direct-video devices switch immediately.
-        if (profile.dualZoomVideo && mode == Mode.VIDEO && cameraStarted && !currentLens.front) {
+        if (effectiveDualZoomVideo() && mode == Mode.VIDEO && cameraStarted && !currentLens.front) {
             showTransitionCover()
             val main = camera.mainPhysicalId
             val zoom = camera.zoom
@@ -2149,6 +2154,12 @@ class MainActivity : AppCompatActivity() {
                 delay(250)
             }
         }
+    }
+
+    private fun onTapToFocus(x: Float, y: Float, viewW: Int, viewH: Int) {
+        if (!cameraStarted || viewW <= 0 || viewH <= 0) return
+        binding.focusRing.showAt(x, y)
+        camera.tapToFocus(x / viewW.toFloat(), y / viewH.toFloat())
     }
 
     private fun flashViewfinder() {

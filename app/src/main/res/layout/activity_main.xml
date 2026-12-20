@@ -25,6 +25,13 @@
         android:layout_height="match_parent"
         android:layout_gravity="center" />
 
+    <!-- Pro Tap-to-Focus animated reticle overlay (non-blocking, matches viewfinder bounds). -->
+    <com.zeez.zecam.ui.FocusRingView
+        android:id="@+id/focusRing"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:layout_gravity="center" />
+
     <!-- Blurred last frame shown while the camera is rebuilt (front/back, RAW, mode switches). -->
     <ImageView
         android:id="@+id/transitionCover"

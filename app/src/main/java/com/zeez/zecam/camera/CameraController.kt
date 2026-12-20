@@ -15,6 +15,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.DynamicRangeProfiles
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -245,6 +246,14 @@ class CameraController(context: Context) {
     private var faceDetectMode: Int = CameraMetadata.STATISTICS_FACE_DETECT_MODE_OFF
     private var activeArrayWidth = 1f
     private var activeArrayHeight = 1f
+    private var maxAfRegions = 0
+    private var maxAeRegions = 0
+    @Volatile
+    private var tapMeteringRect: MeteringRectangle? = null
+    private val clearTapFocus = Runnable {
+        tapMeteringRect = null
+        if (device != null && session != null) submitPreviewRequest()
+    }
 
     // Camera actually opened: the lens's own, or the vendor video camera (see VENDOR_VIDEO_CAMERA_ID).
     // Note: in dim light the HAL shows a main-lens crop instead of the tele there (f/3.0 can't keep
@@ -433,6 +442,10 @@ class CameraController(context: Context) {
             activeArrayWidth = rect.width().coerceAtLeast(1).toFloat()
             activeArrayHeight = rect.height().coerceAtLeast(1).toFloat()
         }
+        maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+        tapMeteringRect = null
+        cameraHandler.removeCallbacks(clearTapFocus)
         val physSize = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
         flashAvailable = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
         val focalMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
@@ -1064,8 +1077,90 @@ class CameraController(context: Context) {
         return if (wanted in available) wanted else available.lastOrNull() ?: wanted
     }
 
+    /**
+     * Pro Tap-to-Focus & Tap-to-Meter at upright viewfinder normalized coordinates `(normX, normY)`
+     * in `0..1`. Maps cleanly through sensor orientation, front-camera mirror, and active zoom crop,
+     * triggers immediate AF lock, and returns gracefully to continuous AF/AE after 4 seconds.
+     */
+    fun tapToFocus(normX: Float, normY: Float) {
+        if (!::characteristics.isInitialized || device == null || session == null) return
+        if (!settings.focusAuto) return
+        if (maxAfRegions <= 0 && maxAeRegions <= 0) return
+
+        val x = normX.coerceIn(0.05f, 0.95f)
+        val y = normY.coerceIn(0.05f, 0.95f)
+        val isFront = characteristics.get(CameraCharacteristics.LENS_FACING) == CameraMetadata.LENS_FACING_FRONT
+        val ux = if (isFront) 1f - x else x
+        val uy = y
+
+        // Map upright portrait coordinates -> sensor active-array normalized coordinates.
+        val orient = (characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90) % 360
+        val sx: Float
+        val sy: Float
+        when (orient) {
+            90 -> {
+                sx = uy
+                sy = 1f - ux
+            }
+            270 -> {
+                sx = 1f - uy
+                sy = ux
+            }
+            180 -> {
+                sx = 1f - ux
+                sy = 1f - uy
+            }
+            else -> {
+                sx = ux
+                sy = uy
+            }
+        }
+
+        // Narrow into the zoomed center crop when digital zoom > 1x is active.
+        val z = (zoomRatio ?: 1f).coerceAtLeast(1f)
+        val sensorU = (0.5f + (sx - 0.5f) / z).coerceIn(0.02f, 0.98f)
+        val sensorV = (0.5f + (sy - 0.5f) / z).coerceIn(0.02f, 0.98f)
+
+        val aw = activeArrayWidth.toInt().coerceAtLeast(1)
+        val ah = activeArrayHeight.toInt().coerceAtLeast(1)
+        val boxW = (aw * 0.14f / z).toInt().coerceIn(80, aw / 2)
+        val boxH = (ah * 0.14f / z).toInt().coerceIn(80, ah / 2)
+        val left = ((sensorU * aw).toInt() - boxW / 2).coerceIn(0, (aw - boxW).coerceAtLeast(0))
+        val top = ((sensorV * ah).toInt() - boxH / 2).coerceIn(0, (ah - boxH).coerceAtLeast(0))
+        val rect = MeteringRectangle(left, top, boxW, boxH, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+
+        cameraHandler.post {
+            val captureSession = session ?: return@post
+            val surface = previewSurface ?: return@post
+            if (device == null) return@post
+            tapMeteringRect = rect
+            cameraHandler.removeCallbacks(clearTapFocus)
+            try {
+                val template = if (mode == Mode.VIDEO) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+                // 1) Update repeating request with the tapped AF/AE region.
+                submitPreviewRequest()
+                // 2) Fire a one-shot AF trigger so the lens locks onto the tapped point immediately.
+                if (maxAfRegions > 0) {
+                    val trigger = buildRequest(captureSession.device, template, surface, repeating = true)
+                    extraTargets.forEach(trigger::addTarget)
+                    if (mode == Mode.VIDEO && recording) recorderSurface?.let(trigger::addTarget)
+                    trigger.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    captureSession.capture(trigger.build(), null, cameraHandler)
+                }
+                // Return to full-frame continuous AF/AE after 4s so panning/walking stays in focus.
+                cameraHandler.postDelayed(clearTapFocus, TAP_FOCUS_HOLD_MS)
+            } catch (e: Exception) {
+                Log.w(TAG, "Tap-to-focus gagal", e)
+            }
+        }
+    }
+
     private fun applyFocus(builder: CaptureRequest.Builder) {
         val s = settings
+        val tapRect = tapMeteringRect
+        if (tapRect != null && s.exposureAuto && maxAeRegions > 0) {
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(tapRect))
+        }
         if (s.focusAuto || !capabilities.manualFocus) {
             val af = if (mode == Mode.VIDEO) {
                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
@@ -1073,6 +1168,9 @@ class CameraController(context: Context) {
                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
             }
             builder.set(CaptureRequest.CONTROL_AF_MODE, af)
+            if (tapRect != null && maxAfRegions > 0) {
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(tapRect))
+            }
             return
         }
         builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
@@ -1545,6 +1643,8 @@ class CameraController(context: Context) {
         softwareGyroEisActive = false
         recording = false
         hdrAutoEvSteps = 0
+        tapMeteringRect = null
+        cameraHandler.removeCallbacks(clearTapFocus)
     }
 
     fun release() {
@@ -1575,6 +1675,7 @@ class CameraController(context: Context) {
         private const val TAG = "zeMaster"
         private const val LIVE_UPDATE_INTERVAL_MS = 150L
         private const val VIDEO_LIVE_UPDATE_INTERVAL_MS = 320L
+        private const val TAP_FOCUS_HOLD_MS = 4000L
         private const val MAX_BRACKET_NS = 125_000_000L
 
         // Hidden logical back camera (physical 2/3/4) the stock camera records video from. With

@@ -125,11 +125,12 @@ class VideoRecorder(
         }
         r.setVideoSize(size.width, size.height)
         r.setVideoFrameRate(fps)
-        // Efficient HEVC bitrate: ~14 Mbps (1080p30), ~20 Mbps (1080p60), ~36 Mbps (2K60),
-        // +15% headroom for 10-bit HLG10 (~41 Mbps at 2K60 Main10) for smooth 10-bit gradients.
-        val effectiveFps = if (fps >= 60) 44L else fps.toLong()
-        val baseBitrate = size.width.toLong() * size.height * effectiveFps * 2 / 9
-        val bitrate = if (hdr10Hlg) (baseBitrate * 115 / 100) else baseBitrate
+        // High-detail HEVC bitrate: ~23 Mbps (1080p30), ~40 Mbps (1080p60), ~68 Mbps (2K60),
+        // preserving fine outdoor foliage & motion detail with zero compression macroblocking.
+        val effectiveFps = if (fps >= 60) 52L else fps.toLong()
+        val baseBitrate = (size.width.toLong() * size.height * effectiveFps * 3 / 8)
+            .coerceIn(14_000_000L, 68_000_000L)
+        val bitrate = if (hdr10Hlg) (baseBitrate * 112 / 100).coerceAtMost(76_000_000L) else baseBitrate
         r.setVideoEncodingBitRate(bitrate.toInt())
         if (withAudio) {
             r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)

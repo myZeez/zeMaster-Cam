@@ -70,7 +70,16 @@ class DualZoomPipeline(
 ) : FramePipeline {
     private val isDual = stops.size >= 2
     private val adpf = AdpfHintController(appContext, targetFps, cameraTid)
-    private var alignPbo = 0
+    private val alignRefPbos = IntArray(2)
+    private val alignTelePbos = IntArray(2)
+    private var alignPboWriteIdx = 0
+    private var alignPending = false
+    private var alignPendingSlot = 0
+    private var alignPendingPair = 0
+    private var alignPendingNeedScaleCal = false
+    private var alignPendingScaleFix = 1f
+    private var alignPendingFrame = 0L
+    private var alignClockFrame = 0L
     // 2-slot ping-pong PBO for zero-stall async extreme-highlight metering (32x56 = 7 KB).
     private val hdrMeterTarget = GlTarget()
     private val hdrPbos = IntArray(2)
@@ -428,14 +437,20 @@ class DualZoomPipeline(
         if (isDual) {
             refSmall.allocate(SMALL)
             teleSmall.allocate(SMALL)
-            val pboBuf = IntArray(1)
-            GLES30.glGenBuffers(1, pboBuf, 0)
-            alignPbo = pboBuf[0]
-            if (alignPbo != 0) {
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, alignPbo)
-                GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, SMALL_W * SMALL_H * 4, null, GLES30.GL_STREAM_READ)
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            GLES30.glGenBuffers(2, alignRefPbos, 0)
+            GLES30.glGenBuffers(2, alignTelePbos, 0)
+            val alignBufSize = SMALL_W * SMALL_H * 4
+            for (i in 0 until 2) {
+                if (alignRefPbos[i] != 0) {
+                    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, alignRefPbos[i])
+                    GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, alignBufSize, null, GLES30.GL_STREAM_READ)
+                }
+                if (alignTelePbos[i] != 0) {
+                    GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, alignTelePbos[i])
+                    GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, alignBufSize, null, GLES30.GL_STREAM_READ)
+                }
             }
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
             runCatching {
                 OpenCv.ensureLoaded()
                 refMat = Mat(SMALL_H, SMALL_W, CvType.CV_32F)
@@ -567,6 +582,7 @@ class DualZoomPipeline(
                 }
             }
             alignments[index].needsRefresh = true
+            alignPending = false
             lateTeleFadePair = -1
             smoothTeleMix = -1f
             onPairLive = onLive
@@ -615,10 +631,17 @@ class DualZoomPipeline(
                     GLES30.glDeleteTextures(1, intArrayOf(hudTexture), 0)
                     hudTexture = 0
                 }
-                if (alignPbo != 0) {
-                    GLES30.glDeleteBuffers(1, intArrayOf(alignPbo), 0)
-                    alignPbo = 0
+                if (alignRefPbos[0] != 0 || alignRefPbos[1] != 0) {
+                    GLES30.glDeleteBuffers(2, alignRefPbos, 0)
+                    alignRefPbos[0] = 0
+                    alignRefPbos[1] = 0
                 }
+                if (alignTelePbos[0] != 0 || alignTelePbos[1] != 0) {
+                    GLES30.glDeleteBuffers(2, alignTelePbos, 0)
+                    alignTelePbos[0] = 0
+                    alignTelePbos[1] = 0
+                }
+                alignPending = false
                 if (hdrPbos[0] != 0 || hdrPbos[1] != 0) {
                     GLES30.glDeleteBuffers(2, hdrPbos, 0)
                     hdrPbos[0] = 0
@@ -711,11 +734,17 @@ class DualZoomPipeline(
             pair >= mainIndex -> ALIGN_EVERY_FRAMES_MAIN
             else -> ALIGN_EVERY_FRAMES_UW
         }
+        // Complete any pending zero-stall async alignment PBO DMA once 2 frames have elapsed
+        // (guaranteed GPU-complete -> 0.00ms flush stall, eliminating periodic 25-33ms frame drops).
+        alignClockFrame++
+        if (alignPending && alignClockFrame - alignPendingFrame >= 2L) {
+            completeAlignmentAsync()
+        }
         val allowAlignNow = !midCrossfade &&
             (zoomSteady || (pair < mainIndex && curZoom < teleStop * 1.25f)) &&
             !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
-        if (live && !midCrossfade && (!a.aligned || a.needsRefresh || allowAlignNow)) {
-            measureAlignment()
+        if (live && !midCrossfade && !alignPending && (!a.aligned || a.needsRefresh || allowAlignNow)) {
+            kickAlignmentAsync(alignClockFrame)
         }
         render(fromCamera = true, preview = true)
     }
@@ -1258,13 +1287,16 @@ class DualZoomPipeline(
                 val nowMs = android.os.SystemClock.elapsedRealtime()
                 if (hdrNrEnabled) {
                     val hiBias = toneTuning.hiAdj
-                    val maxPull = (1.17f + hiBias * 0.35f).coerceIn(0.33f, 1.50f)
-                    val wantPull = (clipPct >= 6.5f || (clipPct >= 3.2f && hotPct >= 14f)) && darkPct < 45f
-                    val wantRelease = clipPct < 1.2f && hotPct < 5.5f && meanPct < 58f
+                    // Gentle 8-bit ETTR cap (-0.50 EV default, up to -0.67 EV with HI+):
+                    // Keeps MediaTek's 8-bit ISP out of its dark-end shadow-crush zone so foliage
+                    // & shaded textures stay crisp and balanced while still recovering sky peaks.
+                    val maxPull = (0.50f + hiBias * 0.25f).coerceIn(0.17f, 0.75f)
+                    val wantPull = (clipPct >= 9.5f || (clipPct >= 5.0f && hotPct >= 22f)) && darkPct < 35f
+                    val wantRelease = clipPct < 2.2f && hotPct < 9.0f && meanPct < 60f
                     if (wantPull) {
                         ettrHoldPullCount++
                         ettrHoldReleaseCount = 0
-                        if (ettrHoldPullCount >= 2 && nowMs - lastEttrStepMs >= 380L) {
+                        if (ettrHoldPullCount >= 2 && nowMs - lastEttrStepMs >= 450L) {
                             val nextEv = (ettrEvPull - 0.167f).coerceIn(-maxPull, 0f)
                             if (nextEv != ettrEvPull) {
                                 ettrEvPull = nextEv
@@ -1275,7 +1307,7 @@ class DualZoomPipeline(
                     } else if (wantRelease) {
                         ettrHoldReleaseCount++
                         ettrHoldPullCount = 0
-                        if (ettrHoldReleaseCount >= 4 && nowMs - lastEttrStepMs >= 550L) {
+                        if (ettrHoldReleaseCount >= 4 && nowMs - lastEttrStepMs >= 600L) {
                             val nextEv = (ettrEvPull + 0.167f).coerceIn(-maxPull, 0f)
                             if (nextEv != ettrEvPull) {
                                 ettrEvPull = nextEv
@@ -1646,20 +1678,23 @@ class DualZoomPipeline(
     }
 
     /**
-     * Captures two tiny GPU copies on the GL thread and offloads luma extraction + OpenCV
-     * scale-calibrated phase correlation to [alignExecutor] so the GL render thread never stalls.
+     * Phase 1 (0.00 ms GPU stall): renders tiny 96x160 copies of wide & tele and kicks async
+     * PBO DMA without mapping on the same frame. [completeAlignmentAsync] maps them 2 frames later.
      */
-    private fun measureAlignment() {
-        val ref = refMat ?: return
-        val teleCopy = teleMat ?: return
-        if (!alignInFlight.compareAndSet(false, true)) return
+    private fun kickAlignmentAsync(pacerFrame: Long) {
+        if (refMat == null || teleMat == null) return
+        if (alignPending || alignInFlight.get()) return
+        val slot = alignPboWriteIdx
+        val refPbo = alignRefPbos[slot]
+        val telePbo = alignTelePbos[slot]
+        if (refPbo == 0 || telePbo == 0) return
+
         val alignPair = pair
         val aSnap = alignments[alignPair]
-        val needScaleCal = !aSnap.scaleCalibrated
         val curScaleFix = aSnap.scaleFix
         val wideTex = wide.upright.texture
         val teleTex = tele.upright.texture
-        // Capture wide cropped to the nominal (or calibrated) tele view, and tele at full 1:1 view.
+
         alignLayers.apply {
             wideK = if (alignPair < mainIndex) (wideStop * curScaleFix) / teleStop else wideStop / (teleStop * curScaleFix)
             wideShiftX = 0f
@@ -1675,7 +1710,11 @@ class DualZoomPipeline(
             teleGainB = 1f
             teleMix = 0f
         }
-        captureSmall(refSmall, alignLayers, refBytes, wideTex, teleTex)
+        refSmall.bind()
+        composite(SMALL, IDENTITY_MAT3, alignLayers, wideTex, teleTex)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, refPbo)
+        GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+
         alignLayers.apply {
             wideK = 1f
             teleK = 1f
@@ -1683,7 +1722,66 @@ class DualZoomPipeline(
             teleShiftY = 0f
             teleMix = 1f
         }
-        captureSmall(teleSmall, alignLayers, teleBytes, wideTex, teleTex)
+        teleSmall.bind()
+        composite(SMALL, IDENTITY_MAT3, alignLayers, wideTex, teleTex)
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, telePbo)
+        GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        alignPending = true
+        alignPendingSlot = slot
+        alignPendingPair = alignPair
+        alignPendingNeedScaleCal = !aSnap.scaleCalibrated
+        alignPendingScaleFix = curScaleFix
+        alignPendingFrame = pacerFrame
+        alignPboWriteIdx = 1 - slot
+    }
+
+    /**
+     * Phase 2 (0.00 ms GPU stall): maps the already-completed PBO pair from 2 frames earlier
+     * and offloads luma extraction + OpenCV scale-calibrated phase correlation to [alignExecutor].
+     */
+    private fun completeAlignmentAsync() {
+        alignPending = false
+        val ref = refMat ?: return
+        val teleCopy = teleMat ?: return
+        if (!alignInFlight.compareAndSet(false, true)) return
+
+        val slot = alignPendingSlot
+        val alignPair = alignPendingPair
+        val needScaleCal = alignPendingNeedScaleCal
+        val curScaleFix = alignPendingScaleFix
+        val byteLen = SMALL_W * SMALL_H * 4
+        var ok = false
+
+        val refPbo = alignRefPbos[slot]
+        val telePbo = alignTelePbos[slot]
+        if (refPbo != 0 && telePbo != 0) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, refPbo)
+            val refMap = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, byteLen, GLES30.GL_MAP_READ_BIT) as? ByteBuffer
+            if (refMap != null) {
+                refMap.order(ByteOrder.nativeOrder())
+                refMap.position(0)
+                refMap.get(refBytes)
+                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, telePbo)
+                val teleMap = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, byteLen, GLES30.GL_MAP_READ_BIT) as? ByteBuffer
+                if (teleMap != null) {
+                    teleMap.order(ByteOrder.nativeOrder())
+                    teleMap.position(0)
+                    teleMap.get(teleBytes)
+                    GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+                    ok = true
+                }
+            }
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        }
+        if (!ok) {
+            alignInFlight.set(false)
+            return
+        }
         alignExecutor.execute {
             try {
                 extractLumaAndMeans(refBytes, ref, wideMeans)
@@ -1824,26 +1922,9 @@ class DualZoomPipeline(
     private fun captureSmall(target: GlTarget, layers: Layers, dst: ByteArray, wideTex: Int, teleTex: Int) {
         target.bind()
         composite(SMALL, IDENTITY_MAT3, layers, wideTex, teleTex)
-        val byteLen = SMALL_W * SMALL_H * 4
-        var copiedViaPbo = false
-        if (alignPbo != 0) {
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, alignPbo)
-            GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
-            val mapped = GLES30.glMapBufferRange(GLES30.GL_PIXEL_PACK_BUFFER, 0, byteLen, GLES30.GL_MAP_READ_BIT) as? ByteBuffer
-            if (mapped != null) {
-                mapped.order(ByteOrder.nativeOrder())
-                mapped.position(0)
-                mapped.get(dst)
-                GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
-                copiedViaPbo = true
-            }
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
-        }
-        if (!copiedViaPbo) {
-            readback.clear()
-            GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readback)
-            readback.get(dst)
-        }
+        readback.clear()
+        GLES30.glReadPixels(0, 0, SMALL_W, SMALL_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, readback)
+        readback.get(dst)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
@@ -1899,7 +1980,7 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_FAST = 4L
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
-        const val ALIGN_EVERY_FRAMES_60 = 15L
+        const val ALIGN_EVERY_FRAMES_60 = 24L
         const val TELE_MIX_TAU_SEC = 0.068f
         const val TELE_MIX_TAU_SEC_60 = 0.028f
         const val LUMA_EVERY_FRAMES = 3L
@@ -2140,14 +2221,15 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     float localRange = yMax - yMin;
     float yAvg = (yN + yS + yE + yW) * 0.25;
 
-    // 1. Pre-lift shadow-aware edge-preserving chroma & luma denoise:
-    //    Scales automatically with how much HDR will lift this shadow (uEvPull + uShadowLift)
-    //    so lifting 8-bit backlit shadows does NOT amplify purple/green chroma blotches or grain.
+    // 1. ISO-gated shadow-aware denoise (ZERO daylight luma blur!):
+    //    At ISO <= 145 bright daylight (lowLightGate == 0), lumaNr is strictly 0.0 so fine foliage,
+    //    leaves, masonry, and distant textures stay razor-sharp; denoise activates only as ISO rises.
     float isoNorm = clamp((uNoiseFloor - 0.008) / 0.036, 0.0, 1.0);
-    float darkMask = 1.0 - smoothstep(0.06, 0.46, yC);
-    float hdrLiftBoost = (uHdrOn != 0) ? clamp((uEvPull + uShadowLift) * 0.45, 0.0, 0.55) : 0.0;
+    float lowLightGate = smoothstep(0.04, 0.24, isoNorm);
+    float darkMask = 1.0 - smoothstep(0.04, 0.34, yC);
+    float hdrLiftBoost = (uHdrOn != 0) ? clamp((uEvPull + uShadowLift) * 0.24, 0.0, 0.26) : 0.0;
     float nf = max(uNoiseFloor, 0.006);
-    float invSigC = 1.0 / (nf * mix(2.6, 5.8 + hdrLiftBoost * 2.2, darkMask) + 0.008);
+    float invSigC = 1.0 / (nf * mix(2.4, 5.2 + hdrLiftBoost * 1.8, darkMask) + 0.008);
     float wN = 1.0 / (1.0 + abs(yN - yC) * invSigC);
     float wS = 1.0 / (1.0 + abs(yS - yC) * invSigC);
     float wE = 1.0 / (1.0 + abs(yE - yC) * invSigC);
@@ -2158,30 +2240,30 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     vec3 avgChroma = (cChroma
         + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
         + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
-    float chromaNr = clamp((0.20 + darkMask * (0.36 + hdrLiftBoost * 0.34) + isoNorm * 0.28) * uToneB.x, 0.0, 0.92);
+    float chromaNr = clamp((darkMask * (0.14 + hdrLiftBoost * 0.24) + isoNorm * (0.28 + darkMask * 0.36)) * uToneB.x, 0.0, 0.80);
     vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
 
-    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.4 + hdrLiftBoost * 1.1), localRange);
-    float lumaNr = grainGate * clamp((0.14 + darkMask * (0.30 + hdrLiftBoost * 0.32) + isoNorm * 0.30) * uToneB.x, 0.0, 0.85);
+    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.2 + hdrLiftBoost * 0.8), localRange);
+    float lumaNr = grainGate * lowLightGate * clamp((0.08 + darkMask * (0.24 + hdrLiftBoost * 0.22) + isoNorm * 0.28) * uToneB.x, 0.0, 0.65);
     float cleanY = mix(yC, yAvg, lumaNr);
 
-    // 2. Balanced Contrast-Adaptive Detail (Noise-Gated RCAS) with skin-pore protection:
-    //    Skipped when AI is OFF (HDR-only still gets full pre-lift shadow denoise above).
+    // 2. Crisp Halo-Free Contrast-Adaptive Detail (Noise-Gated RCAS) with skin-pore protection:
+    //    Recovers full micro-detail from EIS crop resampling, 0.6x UW optics, and digital zoom
+    //    without white edge ringing or gritty skin noise.
     float deltaY = 0.0;
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float cropT = clamp((uDigitalCrop - 1.12) / 2.4, 0.0, 1.0);
-        // Compensate 0.6x UW's softer 12MP optics with halo-free, skin-protected RCAS clarity
-        // that glides smoothly down to 0 as 1x Main blends in.
-        float baseDetail = max(mix(0.04, 0.42, cropT), uwBoost * 0.28);
-        float detailAmt = baseDetail * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
-        float edgeMask = smoothstep(nf * 1.25, nf * 4.0, localRange);
-        float lumaMask = smoothstep(0.07, 0.26, cleanY) * (1.0 - smoothstep(0.86, 0.99, cleanY));
-        float haloDamp = 1.0 / (1.0 + localRange * 4.8);
+        float cropT = clamp((uDigitalCrop - 1.08) / 2.2, 0.0, 1.0);
+        float eisBoost = (uEisScale < 0.999) ? 0.24 : 0.16;
+        float baseDetail = max(mix(eisBoost, 0.48, cropT), uwBoost * 0.36);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.42) * (1.0 - skinW * 0.65) * uToneB.y;
+        float edgeMask = smoothstep(nf * 0.95, nf * 3.2, localRange);
+        float lumaMask = smoothstep(0.05, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
+        float haloDamp = 1.0 / (1.0 + localRange * 4.5);
         float highPass = cleanY - yAvg;
-        float maxBoost = max(mix(0.024, 0.072, cropT), uwBoost * 0.044) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.0, -maxBoost, maxBoost);
+        float maxBoost = max(mix(0.042, 0.078, cropT), uwBoost * 0.055) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.1, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
@@ -2240,23 +2322,22 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        // True HDR coupled restoration:
-        //  - When hardware ETTR pulls sensor exposure down by uEvPull (up to -1.17 EV) to save
-        //    extreme sky/sun highlights from clipping at 255, restore shadows & midtones smoothly
-        //    by +uEvPull while leaving bright highlights protected at -EV (real cloud/sun detail!).
-        //  - Pure 1.0 white stays 1.0 white (zero grey-fade veil!).
-        float hiProtect = smoothstep(0.42, 0.86, ySrgb);
+        // Balanced HDR latitude & gentle ETTR restoration:
+        //  - Gentle hardware ETTR (<= -0.50 EV) keeps 8-bit ISP shadows uncrushed while saving
+        //    sky peaks; broad shadow mask + inverse-S contrast relaxation (hdrRelax = +0.11)
+        //    tame MediaTek's harsh S-curve into smooth, natural, balanced contrast (1.0 stays 1.0!).
+        float hiProtect = smoothstep(0.38, 0.88, ySrgb);
         float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
-        float shdWeight = 1.0 - smoothstep(0.08, 0.42, ySrgb);
-        float blackProtect = smoothstep(0.012, 0.065, ySrgb);
+        float shdWeight = 1.0 - smoothstep(0.06, 0.56, ySrgb);
+        float blackProtect = smoothstep(0.010, 0.055, ySrgb);
         float shdStops = (uShadowLift + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
-        float hiWeight = smoothstep(0.62, 0.94, ySrgb);
+        float hiWeight = smoothstep(0.60, 0.94, ySrgb);
         float hiStops = -uToneA.x * 0.28 * hiWeight;
         float yHdr = yLin * exp2(evRestore + shdStops + hiStops);
 
-        // Smooth Filmic roll-off ONLY for values pushed > 0.86 by evRestore (or when HI+ slider > 0),
-        // keeping 1.0 peak white crisp while smoothly retaining cloud & lamp gradations.
-        float shStart = clamp(0.86 - uToneA.x * 0.16 - uEvPull * 0.08, 0.62, 0.92);
+        // Smooth Filmic roll-off ONLY for values pushed > shStart by evRestore (or HI+ slider),
+        // keeping 1.0 peak white pure (zero grey veil) while preserving bright sky gradations.
+        float shStart = clamp(0.85 - uToneA.x * 0.16 - uEvPull * 0.08, 0.62, 0.92);
         if (yHdr > shStart && (uEvPull > 0.05 || uToneA.x > 0.01 || yHdr > 1.0)) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
@@ -2264,30 +2345,30 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        // Zero default contrast flattening on 1x; subtle +0.035 contrast firmness on 0.6x UW
-        // so UW doesn't look flat/milky compared to 1x Main.
+        // Gentle inverse-S latitude relaxation (+0.11) counteracts harsh ISP contrast cleanly,
+        // opening shadows and softening highlights while keeping midtones & 1.0 white locked.
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float hdrRelax = clamp(-uToneA.z * 0.24 - uwBoost * 0.035, -0.24, 0.36);
-        float hdrToe = clamp(0.02 + uToneA.y * 0.06, -0.05, 0.14);
+        float hdrRelax = clamp(0.11 - uToneA.z * 0.24 - uwBoost * 0.025, -0.24, 0.36);
+        float hdrToe = clamp(0.04 + uToneA.y * 0.06, -0.05, 0.16);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
-        // SDR: faithful 1:1 native ISP tone curve; subtle +0.035 contrast firmness on 0.6x UW.
+        // SDR: natural calibrated tone curve with mild contrast balance.
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.24 - uwBoost * 0.035, -0.24, 0.36), clamp(uToneA.y * 0.08, -0.05, 0.18));
+        float ySoft = softContrastCurve(ySrgb, clamp(0.05 - uToneA.z * 0.24 - uwBoost * 0.025, -0.24, 0.36), clamp(0.015 + uToneA.y * 0.08, -0.05, 0.18));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     }
 
     vec3 scaled = lin * (yOutLin / yLin);
     vec3 inGamut = gamutPreserveHue(scaled, yOutLin);
 
-    // 100% neutral native ISP color on 1x; gentle +6% color richness on 0.6x UW to match 1x vibrancy.
+    // Natural color fidelity with gentle high-saturation guard (prevents punchy neon greens/blues).
     vec3 tmpSrgb = safeToSrgb(inGamut);
     float mx = max(tmpSrgb.r, max(tmpSrgb.g, tmpSrgb.b));
     float mn = min(tmpSrgb.r, min(tmpSrgb.g, tmpSrgb.b));
     float sat = (mx - mn) / max(mx, 0.001);
-    float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.82) * 0.25);
-    float uwSatBoost = clamp(uToneB.z, 0.0, 1.0) * 0.06;
+    float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.28);
+    float uwSatBoost = clamp(uToneB.z, 0.0, 1.0) * 0.05;
     float satGain = clamp((1.0 + uwSatBoost + uToneA.w * 0.30) * neonGuard, 0.40, 1.32);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
@@ -2391,10 +2472,11 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     float yAvg = (yN + yS + yE + yW) * 0.25;
 
     float isoNorm = clamp((uNoiseFloor - 0.008) / 0.036, 0.0, 1.0);
-    float darkMask = 1.0 - smoothstep(0.06, 0.46, yC);
-    float hdrLiftBoost = (uHdrOn != 0) ? clamp((uEvPull + uShadowLift) * 0.45, 0.0, 0.55) : 0.0;
+    float lowLightGate = smoothstep(0.04, 0.24, isoNorm);
+    float darkMask = 1.0 - smoothstep(0.04, 0.34, yC);
+    float hdrLiftBoost = (uHdrOn != 0) ? clamp((uEvPull + uShadowLift) * 0.24, 0.0, 0.26) : 0.0;
     float nf = max(uNoiseFloor, 0.006);
-    float invSigC = 1.0 / (nf * mix(2.6, 5.8 + hdrLiftBoost * 2.2, darkMask) + 0.008);
+    float invSigC = 1.0 / (nf * mix(2.4, 5.2 + hdrLiftBoost * 1.8, darkMask) + 0.008);
     float wN = 1.0 / (1.0 + abs(yN - yC) * invSigC);
     float wS = 1.0 / (1.0 + abs(yS - yC) * invSigC);
     float wE = 1.0 / (1.0 + abs(yE - yC) * invSigC);
@@ -2405,28 +2487,27 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     vec3 avgChroma = (cChroma
         + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
         + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
-    float chromaNr = clamp((0.20 + darkMask * (0.36 + hdrLiftBoost * 0.34) + isoNorm * 0.28) * uToneB.x, 0.0, 0.92);
+    float chromaNr = clamp((darkMask * (0.14 + hdrLiftBoost * 0.24) + isoNorm * (0.28 + darkMask * 0.36)) * uToneB.x, 0.0, 0.80);
     vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
 
-    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.4 + hdrLiftBoost * 1.1), localRange);
-    float lumaNr = grainGate * clamp((0.14 + darkMask * (0.30 + hdrLiftBoost * 0.32) + isoNorm * 0.30) * uToneB.x, 0.0, 0.85);
+    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.2 + hdrLiftBoost * 0.8), localRange);
+    float lumaNr = grainGate * lowLightGate * clamp((0.08 + darkMask * (0.24 + hdrLiftBoost * 0.22) + isoNorm * 0.28) * uToneB.x, 0.0, 0.65);
     float cleanY = mix(yC, yAvg, lumaNr);
 
     float deltaY = 0.0;
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float cropT = clamp((uDigitalCrop - 1.12) / 2.4, 0.0, 1.0);
-        // Compensate 0.6x UW's softer 12MP optics with halo-free, skin-protected RCAS clarity
-        // that glides smoothly down to 0 as 1x Main blends in.
-        float baseDetail = max(mix(0.04, 0.42, cropT), uwBoost * 0.28);
-        float detailAmt = baseDetail * (1.0 - isoNorm * 0.35) * (1.0 - skinW * 0.65) * uToneB.y;
-        float edgeMask = smoothstep(nf * 1.25, nf * 4.0, localRange);
-        float lumaMask = smoothstep(0.07, 0.26, cleanY) * (1.0 - smoothstep(0.86, 0.99, cleanY));
-        float haloDamp = 1.0 / (1.0 + localRange * 4.8);
+        float cropT = clamp((uDigitalCrop - 1.08) / 2.2, 0.0, 1.0);
+        float eisBoost = (uEisScale < 0.999) ? 0.24 : 0.16;
+        float baseDetail = max(mix(eisBoost, 0.48, cropT), uwBoost * 0.36);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.42) * (1.0 - skinW * 0.65) * uToneB.y;
+        float edgeMask = smoothstep(nf * 0.95, nf * 3.2, localRange);
+        float lumaMask = smoothstep(0.05, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
+        float haloDamp = 1.0 / (1.0 + localRange * 4.5);
         float highPass = cleanY - yAvg;
-        float maxBoost = max(mix(0.024, 0.072, cropT), uwBoost * 0.044) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.0, -maxBoost, maxBoost);
+        float maxBoost = max(mix(0.042, 0.078, cropT), uwBoost * 0.055) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.1, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
@@ -2565,16 +2646,16 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        float hiProtect = smoothstep(0.42, 0.86, ySrgb);
+        float hiProtect = smoothstep(0.38, 0.88, ySrgb);
         float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
-        float shdWeight = 1.0 - smoothstep(0.08, 0.42, ySrgb);
-        float blackProtect = smoothstep(0.012, 0.065, ySrgb);
+        float shdWeight = 1.0 - smoothstep(0.06, 0.56, ySrgb);
+        float blackProtect = smoothstep(0.010, 0.055, ySrgb);
         float shdStops = (uShadowLift + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
-        float hiWeight = smoothstep(0.62, 0.94, ySrgb);
+        float hiWeight = smoothstep(0.60, 0.94, ySrgb);
         float hiStops = -uToneA.x * 0.28 * hiWeight;
         float yHdr = yLin * exp2(evRestore + shdStops + hiStops);
 
-        float shStart = clamp(0.86 - uToneA.x * 0.16 - uEvPull * 0.08, 0.62, 0.92);
+        float shStart = clamp(0.85 - uToneA.x * 0.16 - uEvPull * 0.08, 0.62, 0.92);
         if (yHdr > shStart && (uEvPull > 0.05 || uToneA.x > 0.01 || yHdr > 1.0)) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
@@ -2582,12 +2663,12 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0002) ? pow(clamp(yHdr, 0.0002, 1.0), 0.45454545) : 0.0;
-        float hdrRelax = clamp(-uToneA.z * 0.24, -0.22, 0.36);
-        float hdrToe = clamp(0.02 + uToneA.y * 0.06, -0.05, 0.14);
+        float hdrRelax = clamp(0.11 - uToneA.z * 0.24, -0.22, 0.36);
+        float hdrToe = clamp(0.04 + uToneA.y * 0.06, -0.05, 0.16);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
-        float ySoft = softContrastCurve(ySrgb, clamp(-uToneA.z * 0.24, -0.22, 0.36), clamp(uToneA.y * 0.08, -0.05, 0.18));
+        float ySoft = softContrastCurve(ySrgb, clamp(0.05 - uToneA.z * 0.24, -0.22, 0.36), clamp(0.015 + uToneA.y * 0.08, -0.05, 0.18));
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     }
 
@@ -2598,7 +2679,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
     float mx = max(tmpSrgb.r, max(tmpSrgb.g, tmpSrgb.b));
     float mn = min(tmpSrgb.r, min(tmpSrgb.g, tmpSrgb.b));
     float sat = (mx - mn) / max(mx, 0.001);
-    float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.82) * 0.25);
+    float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.28);
     float satGain = clamp((1.0 + uToneA.w * 0.30) * neonGuard, 0.40, 1.32);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));

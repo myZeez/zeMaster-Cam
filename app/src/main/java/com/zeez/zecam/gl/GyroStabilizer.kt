@@ -917,8 +917,9 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         const val DEFAULT_FOCAL_U_1X = 1.1694f
         const val DEFAULT_FOCAL_V_1X = 0.6578f
 
-        // 1.28x crop (0.78) matches stock Steady Video EIS margin while retaining ~2000x1125 native pixels on 2K60.
-        const val EIS_CROP_SCALE = 0.78f
+        // 1.19x crop (0.84) preserves +16% more native sensor pixels for razor-sharp 1080p60/2K60
+        // detail while giving full critically-damped walking & panning stabilization margin.
+        const val EIS_CROP_SCALE = 0.84f
         // 360-degree Horizon Lock on 9:16 portrait (exact inscribed worst-case at 45 deg = 0.509).
         const val HLOCK_CROP_SCALE = 0.504f
 

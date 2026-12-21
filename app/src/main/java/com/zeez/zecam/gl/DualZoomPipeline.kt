@@ -91,6 +91,8 @@ class DualZoomPipeline(
     @Volatile private var ettrContinuousEv = 0f
     @Volatile private var targetHiCompress = 0.14f
     @Volatile private var targetShadowLift = 0.12f
+    private var ettrPullConfirm = 0
+    private var ettrReleaseConfirm = 0
     private var lastEttrStepMs = 0L
     private var lastToneWallNs = 0L
     // At 60fps dual-stream (0.6x + 1x), MediaTek ISP 3DNR + final-pass balancedVideoEnhance handle
@@ -778,7 +780,10 @@ class DualZoomPipeline(
     private fun renderPairFor(@Suppress("UNUSED_PARAMETER") zoom: Float): Int = pair
 
     private fun switchStartFor(p: Int): Float =
-        if (p >= mainIndex) SWITCH_START_TELE else SWITCH_START_UW
+        if (p >= mainIndex) SWITCH_START_TELE else if (targetFps >= 60) SWITCH_START_UW_60 else SWITCH_START_UW
+
+    private fun switchEndFor(p: Int): Float =
+        if (p >= mainIndex) 1f else if (targetFps >= 60) SWITCH_END_UW_60 else SWITCH_END_UW
 
     /** Draws the picture at the display zoom, from the newest frame of each lens. */
     private fun render(fromCamera: Boolean, preview: Boolean) {
@@ -943,9 +948,9 @@ class DualZoomPipeline(
         if (fromCamera) {
             val dtToneSec = if (lastToneWallNs == 0L) (1f / targetFps.coerceAtLeast(1)) else ((now - lastToneWallNs) * 1e-9f).coerceIn(0.004f, 0.08f)
             lastToneWallNs = now
-            val evAlpha = 1f - exp(-dtToneSec / 0.16f)
-            val hiAlpha = 1f - exp(-dtToneSec / 0.13f)
-            val shdAlpha = 1f - exp(-dtToneSec / 0.35f)
+            val evAlpha = 1f - exp(-dtToneSec / 0.22f)
+            val hiAlpha = 1f - exp(-dtToneSec / 0.22f)
+            val shdAlpha = 1f - exp(-dtToneSec / 0.38f)
             val targetEvRestore = if (usePost) -ettrEvPull else 0f
             smoothEvPull += (targetEvRestore - smoothEvPull) * evAlpha
             if (abs(targetEvRestore - smoothEvPull) < 0.0015f) smoothEvPull = targetEvRestore
@@ -1332,46 +1337,65 @@ class DualZoomPipeline(
                 if (hdrNrEnabled) {
                     val uwFactor = lastUwBoost.coerceIn(0f, 1f)
                     val hiBias = toneTuning.hiAdj
-                    // Error-driven integral ETTR controller with wide deadband:
-                    //  - Measures POST-ETTR raw sensor clipping (clipPct) before GPU tone mapping;
-                    //  - Pulls hardware AE down smoothly until sky clipping settles inside [1.2%..4.5%]
-                    //    (up to -1.33 EV on 1x and -1.50 EV on 0.6x UW outdoors) so real cloud texture
-                    //    is captured cleanly by the sensor, while local illumination HDR lifts ONLY the
-                    //    foreground/midtones/shadows back to bright daylight!
-                    //  - Deadband [1.2%..4.5%] guarantees ZERO feedback oscillation (-0.83 <-> -0.67).
-                    val darkCapScale = if (clipPct >= 10f) 1f else (1f - ((darkPct - 24f) / 26f).coerceIn(0f, 0.65f))
-                    val maxPull = ((1.33f + uwFactor * 0.17f + hiBias * 0.30f) * darkCapScale).coerceIn(0.33f, 1.67f)
-                    val clipHigh = 4.2f - uwFactor * 0.6f
-                    val clipLow = 1.2f
-                    val hotLow = 7.5f
+                    val iso = (telemetry?.iso ?: 100).toFloat()
+                    val expMs = ((telemetry?.exposureNs ?: 5_000_000L) / 1_000_000f)
+                    // Anti-banding shutter gate:
+                    //  - Pure outdoor sunlight (ISO <= 68, shutter <= 1.5ms): DC daylight has zero
+                    //    AC flicker, allowing full sky ETTR (-1.17 EV on 1x, -1.33 EV on 0.6x UW).
+                    //  - Mixed / indoor / artificial LED light (ISO >= 100 or shutter >= 3.5ms): cap
+                    //    ETTR gently at -0.50 EV so hardware AE stays locked onto 50Hz/60Hz anti-banding
+                    //    harmonics (prevents vertical rolling-shutter flicker stripes!).
+                    val isoDay = (1f - ((iso - 68f) / 45f)).coerceIn(0f, 1f)
+                    val expDay = (1f - ((expMs - 1.5f) / 2.2f)).coerceIn(0f, 1f)
+                    val sunlightGate = isoDay * expDay
+                    val darkCapScale = if (clipPct >= 11f) 1f else (1f - ((darkPct - 24f) / 26f).coerceIn(0f, 0.65f))
+                    val baseMaxPull = 0.50f + sunlightGate * (0.67f + uwFactor * 0.16f)
+                    val maxPull = ((baseMaxPull + hiBias * 0.25f) * darkCapScale).coerceIn(0.33f, 1.50f)
+                    val clipHigh = 5.0f - uwFactor * 0.6f
+                    val clipLow = 1.0f
+                    val hotLow = 7.0f
 
-                    if (clipPct > clipHigh || (clipPct > 2.4f && hotPct > 24f)) {
-                        val excess = maxOf((clipPct - clipHigh) / 14f, (hotPct - 24f) / 36f).coerceIn(0.08f, 1.0f)
-                        ettrContinuousEv = (ettrContinuousEv - excess * 0.15f).coerceIn(-maxPull, 0f)
+                    // Require 2 consecutive ticks outside wide deadband [1.0%..5.0%] before moving,
+                    // and wait 260ms between hardware AE commands so MediaTek AE settles completely
+                    // before the next step (zero overshoot, zero extreme-HDR brightness flicker!).
+                    if (clipPct > clipHigh || (clipPct > 2.8f && hotPct > 26f)) {
+                        ettrPullConfirm++
+                        ettrReleaseConfirm = 0
+                        if (ettrPullConfirm >= 2) {
+                            val excess = maxOf((clipPct - clipHigh) / 14f, (hotPct - 26f) / 36f).coerceIn(0.08f, 1.0f)
+                            ettrContinuousEv = (ettrContinuousEv - excess * 0.14f).coerceIn(-maxPull, 0f)
+                        }
                     } else if (clipPct < clipLow && hotPct < hotLow && meanPct < 54f) {
-                        ettrContinuousEv = (ettrContinuousEv + 0.045f).coerceIn(-maxPull, 0f)
+                        ettrReleaseConfirm++
+                        ettrPullConfirm = 0
+                        if (ettrReleaseConfirm >= 3) {
+                            ettrContinuousEv = (ettrContinuousEv + 0.045f).coerceIn(-maxPull, 0f)
+                        }
                     } else {
-                        // Clamp softly if darkCapScale or maxPull decreased while inside deadband.
+                        ettrPullConfirm = 0
+                        ettrReleaseConfirm = 0
                         ettrContinuousEv = ettrContinuousEv.coerceIn(-maxPull, 0f)
                     }
 
                     // Continuous 60Hz GPU highlight shoulder tracks both active ETTR depth and residual sky heat.
                     val skyHeat = maxOf(((clipPct - 2.0f) / 16f).coerceIn(0f, 1f), ((hotPct - 12f) / 30f).coerceIn(0f, 1f))
-                    val ettrNorm = (-ettrContinuousEv / 1.33f).coerceIn(0f, 1f)
-                    targetHiCompress = (0.12f + maxOf(skyHeat, ettrNorm * 0.65f) * (0.28f + uwFactor * 0.18f)).coerceIn(0.10f, 0.58f)
+                    val ettrNorm = (-ettrContinuousEv / 1.25f).coerceIn(0f, 1f)
+                    targetHiCompress = (0.12f + maxOf(skyHeat, ettrNorm * 0.65f) * (0.28f + uwFactor * 0.18f)).coerceIn(0.10f, 0.56f)
 
-                    // Quantize cleanly to nearest 1/6 EV hardware step with 0.11 EV hysteresis:
-                    // produces ONE continuous hardware AE glide (~0.45s) and locks rock-steady in deadband.
+                    // Quantize cleanly to 1/6 EV steps with 260ms AE settle lock (max 1 step normally,
+                    // 2 steps only on huge >18% blown-sky entrance) -> smooth glide with zero flicker.
                     val step = 1f / 6f
-                    val quantized = (kotlin.math.round(ettrContinuousEv / step) * step).coerceIn(-maxPull, 0f)
-                    val targetHwEv = if (abs(quantized) < 0.04f) 0f else quantized
-                    if (abs(ettrContinuousEv - ettrEvPull) >= 0.11f &&
-                        abs(targetHwEv - ettrEvPull) > 0.01f &&
-                        nowMs - lastEttrStepMs >= 100L
-                    ) {
-                        ettrEvPull = targetHwEv
-                        lastEttrStepMs = nowMs
-                        onHdrEvRequest?.invoke(ettrEvPull)
+                    val delta = ettrContinuousEv - ettrEvPull
+                    if (abs(delta) >= 0.115f && nowMs - lastEttrStepMs >= 260L) {
+                        val maxJump = if (delta < 0f && clipPct >= 18f) step * 2f else step
+                        val clampedStep = delta.coerceIn(-maxJump, step)
+                        val quantized = (kotlin.math.round((ettrEvPull + clampedStep) / step) * step).coerceIn(-maxPull, 0f)
+                        val targetHwEv = if (abs(quantized) < 0.04f) 0f else quantized
+                        if (abs(targetHwEv - ettrEvPull) > 0.01f) {
+                            ettrEvPull = targetHwEv
+                            lastEttrStepMs = nowMs
+                            onHdrEvRequest?.invoke(ettrEvPull)
+                        }
                     }
                 }
                 telemetry?.let { t ->
@@ -1552,7 +1576,7 @@ class DualZoomPipeline(
         val rWideStop = stops[rPair]
         val rTeleStop = stops[rPair + 1]
         val switchStart = switchStartFor(rPair)
-        val switchEnd = if (rPair < mainIndex) SWITCH_END_UW else 1f
+        val switchEnd = switchEndFor(rPair)
         val alignFrom = rWideStop * (rTeleStop / rWideStop).pow(ALIGN_FROM_FRACTION)
         val toward = if (a.aligned) smootherstep(((zoom - alignFrom) / (rTeleStop * switchStart - alignFrom)).coerceIn(0f, 1f)) else 0f
         // Wait for alignment before fading in Tele unless already at >= 99% of teleStop (prevents
@@ -2138,7 +2162,7 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_HIDDEN = 12L
         const val ALIGN_EVERY_FRAMES_60 = 18L
         const val TELE_MIX_TAU_SEC = 0.068f
-        const val TELE_MIX_TAU_SEC_60 = 0.028f
+        const val TELE_MIX_TAU_SEC_60 = 0.055f
         const val LUMA_EVERY_FRAMES = 2L
         const val LUMA_EVERY_FRAMES_60 = 4L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -2169,12 +2193,15 @@ class DualZoomPipeline(
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
         // Smooth dual-stream crossfade windows:
-        //  - UW <-> Main: starts smooth feathered blend at 0.78x and completes handoff smoothly
-        //    by 0.96x with time-damped alpha (tau=68ms -> silky ~220ms melt) and wide edge feather.
+        //  - 30fps UW <-> Main (untouched): 0.78x..0.96x with tau=68ms;
+        //  - 60fps UW <-> Main: 0.86x..0.995x (tK <= 1.01 so 1x covers 99%+ full screen on frame 1
+        //    with ZERO inner rectangle edge seam, melting across 14-16 silky deceleration frames!).
         //  - Main <-> Tele: 4.00x..5.00x quintic smootherstep.
         const val ALIGN_FROM_FRACTION = 0.12f
         const val SWITCH_START_UW = 0.78f
         const val SWITCH_END_UW = 0.96f
+        const val SWITCH_START_UW_60 = 0.86f
+        const val SWITCH_END_UW_60 = 0.995f
         const val SWITCH_START_TELE = 0.80f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele

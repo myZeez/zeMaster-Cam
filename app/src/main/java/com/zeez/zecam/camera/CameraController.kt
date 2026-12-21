@@ -185,6 +185,7 @@ class CameraController(context: Context) {
     // Standard EIS mode for public-camera video, null = off. Never used on the vendor camera:
     // any CONTROL_VIDEO_STABILIZATION_MODE there makes Xiaomi's HAL reconfigure as 0x9200 and abort.
     private var eisMode: Int? = null
+    private var antibandingMode: Int? = null
 
     /** Video stabilisation (EIS) on/off; takes effect at the next [select]. */
     var videoStabilizationEnabled = true
@@ -514,6 +515,13 @@ class CameraController(context: Context) {
             false
         }
         oisSupported = logicalOis || physicalOis
+        val abModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES) ?: IntArray(0)
+        antibandingMode = when {
+            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO in abModes -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO
+            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ in abModes -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ
+            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ in abModes -> CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ
+            else -> null
+        }
         val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
         val hwEisBlocked = disableHwEis || openCameraId in DeviceProfile.current.noHwEisCameraIds
         // Single-lens 1x Horizon Lock uses PREVIEW_STABILIZATION; HDR 60p uses disableHwEis=true
@@ -989,6 +997,7 @@ class CameraController(context: Context) {
                 else -> CaptureRequest.CONTROL_AE_MODE_ON
             }
             builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+            antibandingMode?.let { builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, it) }
             if (flashAvailable) {
                 val hwFlash = when {
                     video && videoTorchEnabled -> CaptureRequest.FLASH_MODE_TORCH

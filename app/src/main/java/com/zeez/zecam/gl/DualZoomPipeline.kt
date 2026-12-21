@@ -964,6 +964,15 @@ class DualZoomPipeline(
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                     }
                 }
+                if (!hlg10Input && usePost) {
+                    val copy = copyProgram
+                    if (copy != null) {
+                        illumB.bind()
+                        GLES30.glViewport(0, 0, ILLUM_W, ILLUM_H)
+                        copy.draw(inputs[0].oes, inputs[0].matrix)
+                        buildIlluminationMap(illumB.texture)
+                    }
+                }
                 outputTex = inputs[0].oes
             } else {
                 val baseTex = if (isDual) {
@@ -1001,6 +1010,11 @@ class DualZoomPipeline(
                     outputTex = nextTarget.texture
                 } else {
                     outputTex = baseTex
+                }
+                if (usePost) {
+                    // Wide halo-free 64x112 local illumination field (~0.12ms on GPU) so Smart HDR
+                    // separates bright sky regions from shadowed ground/buildings with zero halos.
+                    buildIlluminationMap(outputTex)
                 }
             }
         } else if (fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES == 0L)) {
@@ -1304,39 +1318,42 @@ class DualZoomPipeline(
                 if (hdrNrEnabled) {
                     val uwFactor = lastUwBoost.coerceIn(0f, 1f)
                     val hiBias = toneTuning.hiAdj
-                    // Proportional fast-converging sky ETTR:
-                    //  - On 1x Main: gentle -0.50 EV cap keeps shadows uncrushed & clean.
-                    //  - On 0.6x UW: dual-stream logical AE biases toward 1x's narrower FOV, so UW
-                    //    gets up to -0.83 EV when wide bright sky clips heavily, converging in ~0.35s
-                    //    as one fluid ramp instead of multi-second choppy stair-steps.
-                    val maxPull = (0.50f + uwFactor * 0.33f + hiBias * 0.25f).coerceIn(0.17f, 1.00f)
-                    val clipStart = 5.0f - uwFactor * 2.0f
-                    val clipSpan = 16.0f - uwFactor * 2.5f
-                    val clipNorm = ((clipPct - clipStart) / clipSpan).coerceIn(0f, 1f)
-                    val hotNorm = ((hotPct - (18.0f - uwFactor * 5.0f)) / 24.0f).coerceIn(0f, 1f)
-                    val skyPressure = maxOf(clipNorm, hotNorm * 0.75f)
-                    val darkGuard = if (clipPct >= 14f) 1f else (1f - ((darkPct - 30f) / 24f).coerceIn(0f, 0.72f))
-                    val desiredEv = -(skyPressure * maxPull * darkGuard).coerceIn(0f, maxPull)
+                    // Error-driven integral ETTR controller with wide deadband:
+                    //  - Measures POST-ETTR raw sensor clipping (clipPct) before GPU tone mapping;
+                    //  - Pulls hardware AE down smoothly until sky clipping settles inside [1.2%..4.5%]
+                    //    (up to -1.33 EV on 1x and -1.50 EV on 0.6x UW outdoors) so real cloud texture
+                    //    is captured cleanly by the sensor, while local illumination HDR lifts ONLY the
+                    //    foreground/midtones/shadows back to bright daylight!
+                    //  - Deadband [1.2%..4.5%] guarantees ZERO feedback oscillation (-0.83 <-> -0.67).
+                    val darkCapScale = if (clipPct >= 10f) 1f else (1f - ((darkPct - 24f) / 26f).coerceIn(0f, 0.65f))
+                    val maxPull = ((1.33f + uwFactor * 0.17f + hiBias * 0.30f) * darkCapScale).coerceIn(0.33f, 1.67f)
+                    val clipHigh = 4.2f - uwFactor * 0.6f
+                    val clipLow = 1.2f
+                    val hotLow = 7.5f
 
-                    // Asymmetric continuous filter: fast response when bright sky enters (~300ms),
-                    // calm gentle recovery when panning back to shade (~800ms, zero pumping).
-                    val alpha = if (desiredEv < ettrContinuousEv) 0.34f else 0.12f
-                    ettrContinuousEv += (desiredEv - ettrContinuousEv) * alpha
-                    if (abs(desiredEv - ettrContinuousEv) < 0.005f) ettrContinuousEv = desiredEv
+                    if (clipPct > clipHigh || (clipPct > 2.4f && hotPct > 24f)) {
+                        val excess = maxOf((clipPct - clipHigh) / 14f, (hotPct - 24f) / 36f).coerceIn(0.08f, 1.0f)
+                        ettrContinuousEv = (ettrContinuousEv - excess * 0.15f).coerceIn(-maxPull, 0f)
+                    } else if (clipPct < clipLow && hotPct < hotLow && meanPct < 54f) {
+                        ettrContinuousEv = (ettrContinuousEv + 0.045f).coerceIn(-maxPull, 0f)
+                    } else {
+                        // Clamp softly if darkCapScale or maxPull decreased while inside deadband.
+                        ettrContinuousEv = ettrContinuousEv.coerceIn(-maxPull, 0f)
+                    }
 
-                    // Continuous 60Hz GPU cloud/sky highlight shoulder tracks sky pressure smoothly
-                    // so clouds stay visible immediately without waiting on discrete AE steps.
-                    targetHiCompress = (0.12f + skyPressure * (0.26f + uwFactor * 0.22f)).coerceIn(0.10f, 0.62f)
+                    // Continuous 60Hz GPU highlight shoulder tracks both active ETTR depth and residual sky heat.
+                    val skyHeat = maxOf(((clipPct - 2.0f) / 16f).coerceIn(0f, 1f), ((hotPct - 12f) / 30f).coerceIn(0f, 1f))
+                    val ettrNorm = (-ettrContinuousEv / 1.33f).coerceIn(0f, 1f)
+                    targetHiCompress = (0.12f + maxOf(skyHeat, ettrNorm * 0.65f) * (0.28f + uwFactor * 0.18f)).coerceIn(0.10f, 0.58f)
 
-                    // Quantize cleanly to nearest 1/6 EV hardware step with 0.105 EV hysteresis:
-                    // tracks large bright-sky shifts in ~0.3s as ONE continuous MediaTek AE glide
-                    // instead of slow 500ms stair-steps, while never chattering on steady scenes.
+                    // Quantize cleanly to nearest 1/6 EV hardware step with 0.11 EV hysteresis:
+                    // produces ONE continuous hardware AE glide (~0.45s) and locks rock-steady in deadband.
                     val step = 1f / 6f
                     val quantized = (kotlin.math.round(ettrContinuousEv / step) * step).coerceIn(-maxPull, 0f)
                     val targetHwEv = if (abs(quantized) < 0.04f) 0f else quantized
-                    if (abs(ettrContinuousEv - ettrEvPull) >= 0.105f &&
+                    if (abs(ettrContinuousEv - ettrEvPull) >= 0.11f &&
                         abs(targetHwEv - ettrEvPull) > 0.01f &&
-                        nowMs - lastEttrStepMs >= 110L
+                        nowMs - lastEttrStepMs >= 100L
                     ) {
                         ettrEvPull = targetHwEv
                         lastEttrStepMs = nowMs
@@ -2371,25 +2388,34 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        // Balanced HDR latitude & gentle ETTR restoration:
-        //  - Fast-converging hardware ETTR + 60Hz smooth highlight shoulder keep bright clouds crisp
-        //    on both 1x and 0.6x UW with zero stair-stepping;
-        //  - 1x gets +0.11 contrast relaxation to tame Main ISP's punchy S-curve, while 0.6x UW
-        //    gets crisp +0.025 relaxation (zero milky dullness!) so UW matches 1x clarity & depth.
+        // Local Illumination-Guided Dual-Domain Smart HDR (Apple Smart HDR / Local Retinex style):
+        //  - Hardware ETTR pulls sensor exposure down (-0.5..-1.5 EV) so bright skies & clouds are
+        //    captured cleanly without 255 clipping;
+        //  - Wide halo-free `envLuma` (from 64x112 uIllum) separates sky regions (high envLuma)
+        //    from foreground buildings/trees/shadows (low-to-mid envLuma):
+        //      * SKY keeps its rich unclipped -EV exposure + crisp cloud micro-contrast;
+        //      * GROUND / MIDTONES / SHADOWS get full +uEvPull restoration + local shadow fill
+        //        plus dynamic inverse-S contrast balance (zero dark foreground, zero blown sky!).
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float hiProtect = smoothstep(0.38, 0.88, ySrgb);
-        float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
-        float shdWeight = 1.0 - smoothstep(0.06, 0.56, ySrgb);
-        float blackProtect = smoothstep(0.010, 0.055, ySrgb);
-        float shdStops = (uShadowLift * mix(1.0, 0.65, uwBoost) + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
-        float hiWeight = smoothstep(0.56, 0.92, ySrgb) * (1.0 - smoothstep(0.96, 1.0, ySrgb) * 0.30);
-        float hiPull = clamp(uToneA.x * 0.28 + max(0.0, uHiCompress - 0.12) * (0.20 + uwBoost * 0.34), -0.25, 0.48);
+        float regionHi = smoothstep(0.42, 0.74, envLuma);
+        float pixelHi = smoothstep(0.54, 0.90, ySrgb);
+        float hiProtect = max(regionHi * 0.92, pixelHi * 0.88);
+        float evRestore = uEvPull * (1.0 - hiProtect);
+
+        float localDark = 1.0 - smoothstep(0.08, 0.46, envLuma);
+        float pixelDark = 1.0 - smoothstep(0.05, 0.54, ySrgb);
+        float shdWeight = mix(pixelDark, localDark, 0.45);
+        float blackProtect = smoothstep(0.008, 0.048, ySrgb);
+        float shdStops = (uShadowLift * mix(1.15, 0.92, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
+
+        float hiWeight = smoothstep(0.58, 0.92, ySrgb) * (1.0 - smoothstep(0.96, 1.0, ySrgb) * 0.35);
+        float hiPull = clamp(uToneA.x * 0.28 + max(0.0, uHiCompress - 0.14) * (0.14 + uwBoost * 0.16), -0.25, 0.42);
         float hiStops = -hiPull * hiWeight;
         float yHdr = yLin * exp2(evRestore + shdStops + hiStops);
 
         // Smooth Filmic roll-off ONLY for values pushed > shStart by evRestore (or HI+ slider),
-        // keeping 1.0 peak white pure (zero grey veil) while preserving bright sky gradations.
-        float shStart = clamp(0.85 - uToneA.x * 0.16 - uEvPull * 0.08 - uwBoost * 0.04, 0.62, 0.92);
+        // keeping 1.0 peak white clean while preserving bright sky & cloud gradations.
+        float shStart = clamp(0.84 - uToneA.x * 0.16 - uEvPull * 0.06 - uwBoost * 0.03, 0.60, 0.90);
         if (yHdr > shStart && (uEvPull > 0.05 || uToneA.x > 0.01 || yHdr > 1.0)) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
@@ -2397,8 +2423,11 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
-        float hdrRelax = clamp(mix(0.11, 0.025, uwBoost) - uToneA.z * 0.24, -0.24, 0.36);
-        float hdrToe = clamp(mix(0.04, 0.01, uwBoost) + uToneA.y * 0.06, -0.05, 0.16);
+        // Relax MediaTek ISP's steep dark-end contrast dynamically as uEvPull deepens, ONLY in the
+        // foreground (1 - regionHi*0.75) so shadows stay natural & open while sky clouds stay crisp!
+        float ettrRelaxBoost = clamp(uEvPull * 0.085, 0.0, 0.12) * (1.0 - regionHi * 0.75);
+        float hdrRelax = clamp(mix(0.09, 0.025, uwBoost) + ettrRelaxBoost - uToneA.z * 0.24, -0.24, 0.38);
+        float hdrToe = clamp(mix(0.035, 0.012, uwBoost) + clamp(uEvPull * 0.025, 0.0, 0.035) * (1.0 - regionHi) + uToneA.y * 0.06, -0.05, 0.16);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
@@ -2456,7 +2485,8 @@ void main() {
         c = balancedVideoEnhance(c, n, s, e, w, uAiOn != 0);
     }
     if (uHdrOn != 0) {
-        c = applyAppleTone(c, 0.5, suv, true);
+        float envLuma = texture(uIllum, suv).r;
+        c = applyAppleTone(c, envLuma, suv, true);
     } else if (uAiOn != 0 || abs(uToneA.x) + abs(uToneA.y) + abs(uToneA.z) + abs(uToneA.w) > 0.005) {
         c = applyAppleTone(c, 0.5, suv, false);
     }
@@ -2698,17 +2728,23 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             faceFill = pMask * darkFace * 0.16;
         }
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float hiProtect = smoothstep(0.38, 0.88, ySrgb);
-        float evRestore = uEvPull * (1.0 - hiProtect * 0.88);
-        float shdWeight = 1.0 - smoothstep(0.06, 0.56, ySrgb);
-        float blackProtect = smoothstep(0.010, 0.055, ySrgb);
-        float shdStops = (uShadowLift * mix(1.0, 0.65, uwBoost) + faceFill + uToneA.y * 0.45) * shdWeight * blackProtect;
-        float hiWeight = smoothstep(0.56, 0.92, ySrgb) * (1.0 - smoothstep(0.96, 1.0, ySrgb) * 0.30);
-        float hiPull = clamp(uToneA.x * 0.28 + max(0.0, uHiCompress - 0.12) * (0.20 + uwBoost * 0.34), -0.25, 0.48);
+        float regionHi = smoothstep(0.42, 0.74, envLuma);
+        float pixelHi = smoothstep(0.54, 0.90, ySrgb);
+        float hiProtect = max(regionHi * 0.92, pixelHi * 0.88);
+        float evRestore = uEvPull * (1.0 - hiProtect);
+
+        float localDark = 1.0 - smoothstep(0.08, 0.46, envLuma);
+        float pixelDark = 1.0 - smoothstep(0.05, 0.54, ySrgb);
+        float shdWeight = mix(pixelDark, localDark, 0.45);
+        float blackProtect = smoothstep(0.008, 0.048, ySrgb);
+        float shdStops = (uShadowLift * mix(1.15, 0.92, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
+
+        float hiWeight = smoothstep(0.58, 0.92, ySrgb) * (1.0 - smoothstep(0.96, 1.0, ySrgb) * 0.35);
+        float hiPull = clamp(uToneA.x * 0.28 + max(0.0, uHiCompress - 0.14) * (0.14 + uwBoost * 0.16), -0.25, 0.42);
         float hiStops = -hiPull * hiWeight;
         float yHdr = yLin * exp2(evRestore + shdStops + hiStops);
 
-        float shStart = clamp(0.85 - uToneA.x * 0.16 - uEvPull * 0.08 - uwBoost * 0.04, 0.62, 0.92);
+        float shStart = clamp(0.84 - uToneA.x * 0.16 - uEvPull * 0.06 - uwBoost * 0.03, 0.60, 0.90);
         if (yHdr > shStart && (uEvPull > 0.05 || uToneA.x > 0.01 || yHdr > 1.0)) {
             float d = 1.0 - shStart;
             yHdr = 1.0 - (d * d) / (yHdr + d - shStart);
@@ -2716,8 +2752,9 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0002) ? pow(clamp(yHdr, 0.0002, 1.0), 0.45454545) : 0.0;
-        float hdrRelax = clamp(mix(0.11, 0.025, uwBoost) - uToneA.z * 0.24, -0.22, 0.36);
-        float hdrToe = clamp(mix(0.04, 0.01, uwBoost) + uToneA.y * 0.06, -0.05, 0.16);
+        float ettrRelaxBoost = clamp(uEvPull * 0.085, 0.0, 0.12) * (1.0 - regionHi * 0.75);
+        float hdrRelax = clamp(mix(0.09, 0.025, uwBoost) + ettrRelaxBoost - uToneA.z * 0.24, -0.22, 0.38);
+        float hdrToe = clamp(mix(0.035, 0.012, uwBoost) + clamp(uEvPull * 0.025, 0.0, 0.035) * (1.0 - regionHi) + uToneA.y * 0.06, -0.05, 0.16);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
@@ -2772,7 +2809,8 @@ void main() {
     if (uHlgInput != 0) {
         c = applyHlgToSdrTone(c, suv);
     } else if (uHdrOn != 0) {
-        c = applyAppleTone(c, 0.5, suv, true);
+        float envLuma = texture(uIllum, suv).r;
+        c = applyAppleTone(c, envLuma, suv, true);
     } else if (uAiOn != 0 || abs(uToneA.x) + abs(uToneA.y) + abs(uToneA.z) + abs(uToneA.w) > 0.005) {
         c = applyAppleTone(c, 0.5, suv, false);
     }

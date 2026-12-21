@@ -78,6 +78,8 @@ class DualZoomPipeline(
     private var alignPendingPair = 0
     private var alignPendingNeedScaleCal = false
     private var alignPendingScaleFix = 1f
+    private var alignPendingPreShiftX = 0f
+    private var alignPendingPreShiftY = 0f
     private var alignPendingFrame = 0L
     private var alignClockFrame = 0L
     // 2-slot ping-pong PBO for zero-stall async extreme-highlight metering (32x56 = 7 KB).
@@ -140,6 +142,7 @@ class DualZoomPipeline(
     // over a silky ~160-200ms (~10-12 frames at 60fps) instead of a 3-frame abrupt snap.
     private var smoothTeleMix = -1f
     private var lastMixWallNs = 0L
+    private var prevLayersZoom = 0f
     // If zooming down into a wider lens (e.g. 5x -> 0.6x) and the wide lens wakes up slightly
     // after zoom passed 1x, smoothly glide visual zoom from the held stop to displayZoom instead
     // of snapping in one frame.
@@ -276,6 +279,13 @@ class DualZoomPipeline(
     private class Alignment {
         var shiftX = 0f
         var shiftY = 0f
+        // Per-frame 60Hz smoothed live parallax shift (never jumps in a single frame).
+        var smoothShiftX = 0f
+        var smoothShiftY = 0f
+        // Rock-solid frozen anchor while settled at 0.60x (prevents 0.6x from twitching or
+        // drifting by itself while panning; pre-syncs invisibly whenever settled on 1.0x).
+        var lockedUwShiftX = 0f
+        var lockedUwShiftY = 0f
         // Pending outlier candidate: large shift jumps (> OUTLIER_JUMP) must be confirmed twice
         // consecutively before being accepted, preventing random phaseCorrelate glitches.
         var pendingShiftX = 0f
@@ -283,7 +293,10 @@ class DualZoomPipeline(
         var pendingConfirmCount = 0
         // Optical scale factor: trueTeleZoom / nominalTeleZoom (e.g. 0.96 if 5x lens is really 4.8x).
         var scaleFix = 1f
+        var smoothSafeScale = 1f
         var scaleCalibrated = false
+        var scaleCalSamples = 0
+        var scaleCalSum = 0f
         val gain = floatArrayOf(1f, 1f, 1f)
         // Per-frame 60Hz temporally smoothed gain so alignment refreshes NEVER cause discrete
         // 400ms brightness/color jumps during panning or sky exposure adaptation.
@@ -730,12 +743,14 @@ class DualZoomPipeline(
         val zoomSteady = displayZoom == renderedZoom && lateWideGlideStartNs == 0L
         val curZoom = displayZoom ?: stops[pair]
         val a = alignments[pair]
-        // Keep UW <-> Main alignment continuously fresh when settled at 0.6x or 1x, but FREEZE
-        // updates during the active crossfade (0.01..0.99) so alignment never jolts mid-blend.
+        // Keep UW <-> Main alignment silently fresh ONLY when zoom is settled (at 0.6x or 1x),
+        // freezing updates completely during zoom animations and crossfades so there is ZERO
+        // mid-switch or post-switch position snap ("koreksi posisi").
         val settledOnTele = pair >= mainIndex && curZoom >= teleStop * switchStart
         val midCrossfade = smoothTeleMix in 0.01f..0.99f
         val alignPeriod = when {
             !a.aligned || a.needsRefresh -> ALIGN_EVERY_FRAMES_FAST
+            pair < mainIndex && smoothTeleMix >= 0.99f -> ALIGN_EVERY_FRAMES_HIDDEN
             targetFps >= 60 -> ALIGN_EVERY_FRAMES_60
             pair >= mainIndex -> ALIGN_EVERY_FRAMES_MAIN
             else -> ALIGN_EVERY_FRAMES_UW
@@ -746,10 +761,9 @@ class DualZoomPipeline(
         if (alignPending && alignClockFrame - alignPendingFrame >= 2L) {
             completeAlignmentAsync()
         }
-        val allowAlignNow = !midCrossfade &&
-            (zoomSteady || (pair < mainIndex && curZoom < teleStop * 1.25f)) &&
+        val allowAlignNow = zoomSteady && !midCrossfade &&
             !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
-        if (live && !midCrossfade && !alignPending && (!a.aligned || a.needsRefresh || allowAlignNow)) {
+        if (live && zoomSteady && !midCrossfade && !alignPending && (!a.aligned || a.needsRefresh || allowAlignNow)) {
             kickAlignmentAsync(alignClockFrame)
         }
         render(fromCamera = true, preview = true)
@@ -1586,22 +1600,55 @@ class DualZoomPipeline(
 
         if (a.aligned) {
             if (rPair < mainIndex) {
-                // Pair below 1x (UW + Main): keep 1x Main fixed at (0, 0) with zero shift and 1.0
-                // scale at 1x, while UW is shifted & scale-matched onto 1x's optical center.
+                // Pair below 1x (UW + Main):
+                //  1. CONSTANT safeScale from FIXED_UW_SHIFT_BUDGET (never depends on live shiftX/Y)
+                //     so NEITHER 1x Main NOR 0.6x UW can ever breathe/zoom by itself!
+                //  2. When settled at 1.0x (teleMix >= 0.99, UW invisible), smoothShift & lockedUwShift
+                //     silently pre-lock onto the exact live close-up parallax (e.g. steering wheel).
+                //  3. When settled at 0.60x (toward == 0), UW uses frozen lockedUwShift so 0.6x NEVER
+                //     moves or twitches by itself!
+                //  4. During 0.63x..0.78x zoom-in (toward: 0 -> 1), UW glides invisibly from
+                //     lockedUwShift -> full live smoothShift so 0.6x & 1x overlap pixel-for-pixel!
                 val effRatio = ratio * scaleFix
-                val anchorX = a.shiftX.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
-                val anchorY = a.shiftY.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
-                val remX = a.shiftX - anchorX
-                val remY = a.shiftY - anchorY
-                wShiftX = (anchorX + remX * toward) * effRatio
-                wShiftY = (anchorY + remY * toward) * effRatio
+                val uwInvisible = teleMix >= 0.99f
+                val isZoomMoving = abs(zoom - prevLayersZoom) > 0.002f
+                prevLayersZoom = zoom
+                val midZoomOrFade = teleMix in 0.01f..0.99f || isZoomMoving
+                // Update smoothShift ONLY when the update is 100% invisible on screen:
+                //  - at 1.0x (uwInvisible == true): 0.6x layer has alpha 0;
+                //  - at 0.60x (toward == 0): wShift uses frozen lockedUwShift exclusively.
+                // Therefore NEITHER 0.6x NOR 1.0x can ever twitch, drift, or snap by itself!
+                if (!midZoomOrFade && (uwInvisible || toward <= 0.001f)) {
+                    val shiftTau = if (uwInvisible) 0.06f else 0.16f
+                    val shiftAlpha = 1f - exp(-dtMixSec / shiftTau)
+                    a.smoothShiftX += (a.shiftX - a.smoothShiftX) * shiftAlpha
+                    a.smoothShiftY += (a.shiftY - a.smoothShiftY) * shiftAlpha
+                    if (uwInvisible) {
+                        a.lockedUwShiftX = a.smoothShiftX.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                        a.lockedUwShiftY = a.smoothShiftY.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                    }
+                }
+                val liveX = a.smoothShiftX.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
+                val liveY = a.smoothShiftY.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
+                val effShiftX = a.lockedUwShiftX + (liveX - a.lockedUwShiftX) * toward
+                val effShiftY = a.lockedUwShiftY + (liveY - a.lockedUwShiftY) * toward
+                wShiftX = effShiftX * effRatio
+                wShiftY = effShiftY * effRatio
                 wK = (rWideStop * scaleFix) / zoom
-                // Constant safeScale across 0.6x..1x; if we just swapped live from Pair 1 -> Pair 0
-                // while zooming out above 1x, ease smoothly from Pair 1's anchorScale to safeScale
-                // by 1x so there is zero zoom pop at the handoff.
-                val maxW = maxOf(abs(anchorX * effRatio), abs(anchorY * effRatio))
+
+                // Fixed safeScale margin covers +/- FIXED_UW_SHIFT_BUDGET at 0.60x with ZERO
+                // runtime zoom breathing on either 0.6x or 1.0x Main.
+                val fixedMaxW = FIXED_UW_SHIFT_BUDGET * effRatio
                 val minScaleEdge = if (scaleFix > 1f) 1f / scaleFix else 1f
-                val safeScale = minOf(1f / (1f + 2f * maxW), minScaleEdge)
+                val targetSafeScale = minOf(1f / (1f + 2f * fixedMaxW), minScaleEdge)
+                if (a.smoothSafeScale >= 0.999f) {
+                    a.smoothSafeScale = targetSafeScale
+                } else {
+                    val scAlpha = 1f - exp(-dtMixSec / 0.25f)
+                    a.smoothSafeScale += (targetSafeScale - a.smoothSafeScale) * scAlpha
+                    if (abs(targetSafeScale - a.smoothSafeScale) < 0.0005f) a.smoothSafeScale = targetSafeScale
+                }
+                val safeScale = a.smoothSafeScale
                 val effScale = if (pair0CarryFromZoom > rTeleStop * 1.02f && zoom > rTeleStop) {
                     val carryT = smoothstep(((zoom - rTeleStop) / (pair0CarryFromZoom - rTeleStop)).coerceIn(0f, 1f))
                     safeScale + (pair0CarryScale - safeScale) * carryT
@@ -1757,11 +1804,17 @@ class DualZoomPipeline(
         val curScaleFix = aSnap.scaleFix
         val wideTex = wide.upright.texture
         val teleTex = tele.upright.texture
+        // For Pair 0 (UW + Main), pre-shift refSmall by current shift estimate once aligned so
+        // phaseCorrelate measures only the tiny residual around (0, 0) dead-center of the Hanning
+        // window — eliminates close-up parallax under-estimation (e.g. car steering wheel at 0.5m).
+        val effRatio = (wideStop * curScaleFix) / teleStop
+        val preShiftX = if (alignPair < mainIndex && aSnap.aligned) aSnap.shiftX.coerceIn(-0.18f, 0.18f) else 0f
+        val preShiftY = if (alignPair < mainIndex && aSnap.aligned) aSnap.shiftY.coerceIn(-0.18f, 0.18f) else 0f
 
         alignLayers.apply {
-            wideK = if (alignPair < mainIndex) (wideStop * curScaleFix) / teleStop else wideStop / (teleStop * curScaleFix)
-            wideShiftX = 0f
-            wideShiftY = 0f
+            wideK = if (alignPair < mainIndex) effRatio else wideStop / (teleStop * curScaleFix)
+            wideShiftX = preShiftX * effRatio
+            wideShiftY = preShiftY * effRatio
             wideGainR = 1f
             wideGainG = 1f
             wideGainB = 1f
@@ -1780,6 +1833,8 @@ class DualZoomPipeline(
 
         alignLayers.apply {
             wideK = 1f
+            wideShiftX = 0f
+            wideShiftY = 0f
             teleK = 1f
             teleShiftX = 0f
             teleShiftY = 0f
@@ -1796,8 +1851,12 @@ class DualZoomPipeline(
         alignPending = true
         alignPendingSlot = slot
         alignPendingPair = alignPair
-        alignPendingNeedScaleCal = !aSnap.scaleCalibrated
+        // On Pair 0, calibrate optical scaleFix AFTER initial shift centering (aSnap.aligned == true)
+        // so scaleCentered() never gets biased by uncentered parallax.
+        alignPendingNeedScaleCal = if (alignPair < mainIndex) (aSnap.aligned && !aSnap.scaleCalibrated) else !aSnap.scaleCalibrated
         alignPendingScaleFix = curScaleFix
+        alignPendingPreShiftX = preShiftX
+        alignPendingPreShiftY = preShiftY
         alignPendingFrame = pacerFrame
         alignPboWriteIdx = 1 - slot
     }
@@ -1816,6 +1875,8 @@ class DualZoomPipeline(
         val alignPair = alignPendingPair
         val needScaleCal = alignPendingNeedScaleCal
         val curScaleFix = alignPendingScaleFix
+        val preShiftX = alignPendingPreShiftX
+        val preShiftY = alignPendingPreShiftY
         val byteLen = SMALL_W * SMALL_H * 4
         var ok = false
 
@@ -1850,16 +1911,23 @@ class DualZoomPipeline(
                 extractLumaAndMeans(refBytes, ref, wideMeans)
                 extractLumaAndMeans(teleBytes, teleCopy, means)
                 var bestShift = Imgproc.phaseCorrelate(ref, teleCopy, window, phaseResponse)
-                var bestResp = phaseResponse[0]
+                val baseResp = phaseResponse[0]
+                var bestResp = baseResp
                 var bestScale = curScaleFix
 
-                // One-time optical scale calibration per pair: sweeps scale candidates around 1.0
-                // and picks the magnification whose phaseCorrelate peak is sharpest, fixing any
-                // slight focal-length / 16:9 crop mismatch between physical sensors.
+                // Optical scale calibration:
+                //  - Pair 0 (UW + Main): runs on already-centered ref/tele over realistic ratios
+                //    (0.92..1.08), only overriding 1.00 when peak improves by > +0.018, and locks
+                //    from a 3-sample consensus average so startup close-ups never lock a wrong scale.
+                //  - Pair 1 (Main + Tele): untouched 30fps calibration.
                 val scaled = scaledMat
                 if (needScaleCal && scaled != null) {
                     var bestRelScale = 1.0f
-                    val coarse = floatArrayOf(0.86f, 0.91f, 0.96f, 1.00f, 1.05f, 1.10f, 1.15f, 1.20f, 1.25f)
+                    val coarse = if (alignPair < mainIndex) {
+                        floatArrayOf(0.92f, 0.95f, 0.98f, 1.00f, 1.02f, 1.05f, 1.08f)
+                    } else {
+                        floatArrayOf(0.86f, 0.91f, 0.96f, 1.00f, 1.05f, 1.10f, 1.15f, 1.20f, 1.25f)
+                    }
                     for (s in coarse) {
                         val candidate = if (s == 1.0f) teleCopy else scaleCentered(teleCopy, scaled, s)
                         val sh = Imgproc.phaseCorrelate(ref, candidate, window, phaseResponse)
@@ -1870,8 +1938,10 @@ class DualZoomPipeline(
                         }
                     }
                     // Fine step around best coarse scale (+/- 0.015, +/- 0.030).
+                    val minS = if (alignPair < mainIndex) 0.92f else 0.82f
+                    val maxS = if (alignPair < mainIndex) 1.08f else 1.30f
                     for (delta in floatArrayOf(-0.030f, -0.015f, 0.015f, 0.030f)) {
-                        val s = (bestRelScale + delta).coerceIn(0.82f, 1.30f)
+                        val s = (bestRelScale + delta).coerceIn(minS, maxS)
                         val candidate = scaleCentered(teleCopy, scaled, s)
                         val sh = Imgproc.phaseCorrelate(ref, candidate, window, phaseResponse)
                         if (phaseResponse[0] > bestResp) {
@@ -1880,17 +1950,18 @@ class DualZoomPipeline(
                             bestRelScale = s
                         }
                     }
-                    // scaleCentered(tele, s) zooms tele in by s; matching that in layers() multiplies
-                    // tele's effective stop by 1/s (for pair 1) or wide's stop by s (for pair 0).
+                    if (alignPair < mainIndex && bestResp < baseResp + 0.018) {
+                        bestRelScale = 1.0f
+                    }
                     bestScale = if (alignPair < mainIndex) {
-                        (curScaleFix * bestRelScale).coerceIn(0.82f, 1.30f)
+                        (curScaleFix * bestRelScale).coerceIn(0.92f, 1.08f)
                     } else {
                         (curScaleFix / bestRelScale).coerceIn(0.82f, 1.30f)
                     }
                 }
 
-                val dx = (bestShift.x / SMALL_W).toFloat()
-                val dy = (bestShift.y / SMALL_H).toFloat()
+                val dx = preShiftX + (bestShift.x / SMALL_W).toFloat()
+                val dy = preShiftY + (bestShift.y / SMALL_H).toFloat()
                 if (bestResp >= MIN_RESPONSE && abs(dx) <= MAX_SHIFT && abs(dy) <= MAX_SHIFT) {
                     val rawG0 = if (wideMeans[0] > 4f) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
                     val rawG1 = if (wideMeans[1] > 4f) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
@@ -1907,11 +1978,25 @@ class DualZoomPipeline(
                         // never knock 0.6x or 5x off-center.
                         if (!first && bestResp < MIN_RESPONSE_SETTLED) return@post
                         var scaleJustChanged = false
-                        if (needScaleCal && bestResp >= MIN_RESPONSE_SCALE) {
-                            scaleJustChanged = abs(bestScale - a.scaleFix) > 0.01f
-                            a.scaleFix = bestScale
-                            a.scaleCalibrated = true
-                            Log.d(TAG, "Pair $alignPair calibrated optical scaleFix=$bestScale (resp=$bestResp)")
+                        if (needScaleCal) {
+                            if (alignPair < mainIndex) {
+                                if (bestResp >= MIN_RESPONSE_SCALE_UW) {
+                                    a.scaleCalSum += bestScale
+                                    a.scaleCalSamples++
+                                    if (a.scaleCalSamples >= 3) {
+                                        val avgScale = (a.scaleCalSum / a.scaleCalSamples).coerceIn(0.92f, 1.08f)
+                                        scaleJustChanged = abs(avgScale - a.scaleFix) > 0.01f
+                                        a.scaleFix = avgScale
+                                        a.scaleCalibrated = true
+                                        Log.d(TAG, "Pair $alignPair calibrated consensus optical scaleFix=$avgScale (resp=$bestResp)")
+                                    }
+                                }
+                            } else if (bestResp >= MIN_RESPONSE_SCALE) {
+                                scaleJustChanged = abs(bestScale - a.scaleFix) > 0.01f
+                                a.scaleFix = bestScale
+                                a.scaleCalibrated = true
+                                Log.d(TAG, "Pair $alignPair calibrated optical scaleFix=$bestScale (resp=$bestResp)")
+                            }
                         }
                         // Outlier rejection: once aligned, ignore single-frame shift jumps > OUTLIER_JUMP
                         // unless confirmed by 2 consecutive consistent measurements.
@@ -1931,7 +2016,7 @@ class DualZoomPipeline(
 
                         val k = when {
                             first -> 1f
-                            refreshing -> 0.45f
+                            refreshing -> 0.55f
                             alignPair < mainIndex -> SETTLED_UW_SMOOTHING
                             else -> SMOOTHING
                         }
@@ -1945,6 +2030,10 @@ class DualZoomPipeline(
                         a.gain[1] += (g1 - a.gain[1]) * k
                         a.gain[2] += (g2 - a.gain[2]) * k
                         if (first) {
+                            a.smoothShiftX = a.shiftX
+                            a.smoothShiftY = a.shiftY
+                            a.lockedUwShiftX = a.shiftX.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                            a.lockedUwShiftY = a.shiftY.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
                             a.smoothGain[0] = a.gain[0]
                             a.smoothGain[1] = a.gain[1]
                             a.smoothGain[2] = a.gain[2]
@@ -1952,7 +2041,7 @@ class DualZoomPipeline(
                             lateTeleFadeStartNs = System.nanoTime()
                         }
                         a.aligned = true
-                        a.needsRefresh = scaleJustChanged
+                        a.needsRefresh = scaleJustChanged || (alignPair < mainIndex && !a.scaleCalibrated)
                         if (first) Log.d(TAG, "Pair $alignPair aligned: shift ($dx, $dy), scale=${a.scaleFix}, gains ${a.gain.joinToString()}, response $bestResp")
                     }
                 }
@@ -2046,7 +2135,8 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_FAST = 4L
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
-        const val ALIGN_EVERY_FRAMES_60 = 24L
+        const val ALIGN_EVERY_FRAMES_HIDDEN = 12L
+        const val ALIGN_EVERY_FRAMES_60 = 18L
         const val TELE_MIX_TAU_SEC = 0.068f
         const val TELE_MIX_TAU_SEC_60 = 0.028f
         const val LUMA_EVERY_FRAMES = 2L
@@ -2070,9 +2160,12 @@ class DualZoomPipeline(
         const val MIN_RESPONSE = 0.14
         const val MIN_RESPONSE_SETTLED = 0.18
         const val MIN_RESPONSE_SCALE = 0.18
+        const val MIN_RESPONSE_SCALE_UW = 0.28
         const val MAX_SHIFT = 0.25f
         // Max shift applied directly to UW / Tele to lock their optical center onto 1x without drift.
         const val MAX_ANCHOR_SHIFT = 0.20f
+        // Constant UW edge-safety shift budget so Pair 0 safeScale NEVER fluctuates or zooms 1x/0.6x.
+        const val FIXED_UW_SHIFT_BUDGET = 0.125f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
         // Smooth dual-stream crossfade windows:

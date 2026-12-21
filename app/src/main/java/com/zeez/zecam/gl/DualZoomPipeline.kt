@@ -78,10 +78,9 @@ class DualZoomPipeline(
     private var alignPendingPair = 0
     private var alignPendingNeedScaleCal = false
     private var alignPendingScaleFix = 1f
-    private var alignPendingPreShiftX = 0f
-    private var alignPendingPreShiftY = 0f
     private var alignPendingFrame = 0L
     private var alignClockFrame = 0L
+    private var illumFrameCounter = 0L
     // 2-slot ping-pong PBO for zero-stall async extreme-highlight metering (32x56 = 7 KB).
     private val hdrMeterTarget = GlTarget()
     private val hdrPbos = IntArray(2)
@@ -983,7 +982,7 @@ class DualZoomPipeline(
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                     }
                 }
-                if (!hlg10Input && usePost) {
+                if (!hlg10Input && usePost && (illumFrameCounter++ % (if (targetFps >= 60) 2L else 1L) == 0L)) {
                     val copy = copyProgram
                     if (copy != null) {
                         illumB.bind()
@@ -1030,9 +1029,9 @@ class DualZoomPipeline(
                 } else {
                     outputTex = baseTex
                 }
-                if (usePost) {
-                    // Wide halo-free 64x112 local illumination field (~0.12ms on GPU) so Smart HDR
-                    // separates bright sky regions from shadowed ground/buildings with zero halos.
+                if (usePost && (illumFrameCounter++ % (if (targetFps >= 60) 2L else 1L) == 0L)) {
+                    // Ultra-light 2-pass 32x56 local illumination field (30Hz at 60fps = <0.03ms GPU):
+                    // zero Immortalis tile-flush stalls while preserving halo-free sky/ground separation.
                     buildIlluminationMap(outputTex)
                 }
             }
@@ -1101,7 +1100,7 @@ class DualZoomPipeline(
         GlQuad.draw(hdrAPosLoc)
     }
 
-    /** Multi-scale wide separable Gaussian blur on 64x112 to produce a smooth local illumination field. */
+    /** Fast 2-pass wide separable Gaussian blur on 32x56 (~0.03ms) for halo-free local illumination. */
     private fun buildIlluminationMap(srcTex: Int) {
         GLES30.glViewport(0, 0, ILLUM_W, ILLUM_H)
         GLES30.glUseProgram(illumProgram)
@@ -1109,27 +1108,17 @@ class DualZoomPipeline(
         GLES30.glUniform1i(illumUTexLoc, 0)
         val dx = 1f / ILLUM_W
         val dy = 1f / ILLUM_H
-        // Pass 1: downsample + luma + horizontal blur (stride 1.5)
+        // Pass 1: downsample + luma + wide horizontal Gaussian blur (stride 2.0 on 32px = ~22% frame width)
         illumA.bind()
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
-        GLES30.glUniform2f(illumUDirLoc, dx * 1.5f, 0f)
+        GLES30.glUniform2f(illumUDirLoc, dx * 2.0f, 0f)
         GLES30.glUniform1i(illumULumaPassLoc, 1)
         GlQuad.draw(illumAPosLoc)
-        // Pass 2: vertical blur (stride 1.5)
+        // Pass 2: wide vertical Gaussian blur -> final smooth illumination field in illumB
         illumB.bind()
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumA.texture)
-        GLES30.glUniform2f(illumUDirLoc, 0f, dy * 1.5f)
+        GLES30.glUniform2f(illumUDirLoc, 0f, dy * 2.0f)
         GLES30.glUniform1i(illumULumaPassLoc, 0)
-        GlQuad.draw(illumAPosLoc)
-        // Pass 3: wide horizontal blur (stride 3.0)
-        illumA.bind()
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumB.texture)
-        GLES30.glUniform2f(illumUDirLoc, dx * 3.0f, 0f)
-        GlQuad.draw(illumAPosLoc)
-        // Pass 4: wide vertical blur (stride 3.0) -> final smooth illumination field in illumB
-        illumB.bind()
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumA.texture)
-        GLES30.glUniform2f(illumUDirLoc, 0f, dy * 3.0f)
         GlQuad.draw(illumAPosLoc)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
@@ -1828,17 +1817,14 @@ class DualZoomPipeline(
         val curScaleFix = aSnap.scaleFix
         val wideTex = wide.upright.texture
         val teleTex = tele.upright.texture
-        // For Pair 0 (UW + Main), pre-shift refSmall by current shift estimate once aligned so
-        // phaseCorrelate measures only the tiny residual around (0, 0) dead-center of the Hanning
-        // window — eliminates close-up parallax under-estimation (e.g. car steering wheel at 0.5m).
+        // Always capture refSmall at pure stateless (0, 0) shift so phaseCorrelate NEVER falls
+        // into a runaway/stuck feedback loop after blurry or fast-moving frames.
         val effRatio = (wideStop * curScaleFix) / teleStop
-        val preShiftX = if (alignPair < mainIndex && aSnap.aligned) aSnap.shiftX.coerceIn(-0.18f, 0.18f) else 0f
-        val preShiftY = if (alignPair < mainIndex && aSnap.aligned) aSnap.shiftY.coerceIn(-0.18f, 0.18f) else 0f
 
         alignLayers.apply {
             wideK = if (alignPair < mainIndex) effRatio else wideStop / (teleStop * curScaleFix)
-            wideShiftX = preShiftX * effRatio
-            wideShiftY = preShiftY * effRatio
+            wideShiftX = 0f
+            wideShiftY = 0f
             wideGainR = 1f
             wideGainG = 1f
             wideGainB = 1f
@@ -1875,12 +1861,8 @@ class DualZoomPipeline(
         alignPending = true
         alignPendingSlot = slot
         alignPendingPair = alignPair
-        // On Pair 0, calibrate optical scaleFix AFTER initial shift centering (aSnap.aligned == true)
-        // so scaleCentered() never gets biased by uncentered parallax.
-        alignPendingNeedScaleCal = if (alignPair < mainIndex) (aSnap.aligned && !aSnap.scaleCalibrated) else !aSnap.scaleCalibrated
+        alignPendingNeedScaleCal = !aSnap.scaleCalibrated
         alignPendingScaleFix = curScaleFix
-        alignPendingPreShiftX = preShiftX
-        alignPendingPreShiftY = preShiftY
         alignPendingFrame = pacerFrame
         alignPboWriteIdx = 1 - slot
     }
@@ -1899,8 +1881,6 @@ class DualZoomPipeline(
         val alignPair = alignPendingPair
         val needScaleCal = alignPendingNeedScaleCal
         val curScaleFix = alignPendingScaleFix
-        val preShiftX = alignPendingPreShiftX
-        val preShiftY = alignPendingPreShiftY
         val byteLen = SMALL_W * SMALL_H * 4
         var ok = false
 
@@ -1934,21 +1914,22 @@ class DualZoomPipeline(
             try {
                 extractLumaAndMeans(refBytes, ref, wideMeans)
                 extractLumaAndMeans(teleBytes, teleCopy, means)
-                var bestShift = Imgproc.phaseCorrelate(ref, teleCopy, window, phaseResponse)
+                val baseShift = Imgproc.phaseCorrelate(ref, teleCopy, window, phaseResponse)
                 val baseResp = phaseResponse[0]
+                var bestShift = baseShift
                 var bestResp = baseResp
                 var bestScale = curScaleFix
 
                 // Optical scale calibration:
-                //  - Pair 0 (UW + Main): runs on already-centered ref/tele over realistic ratios
-                //    (0.92..1.08), only overriding 1.00 when peak improves by > +0.018, and locks
-                //    from a 3-sample consensus average so startup close-ups never lock a wrong scale.
+                //  - Pair 0 (UW + Main): factory focal ratio is already accurate near 1.00; only
+                //    override 1.00 (within 0.96..1.03) when a high-confidence peak (>= 0.45) beats
+                //    1.00 by > +0.035, preventing close-up indoor startups from locking wrong scale!
                 //  - Pair 1 (Main + Tele): untouched 30fps calibration.
                 val scaled = scaledMat
                 if (needScaleCal && scaled != null) {
                     var bestRelScale = 1.0f
                     val coarse = if (alignPair < mainIndex) {
-                        floatArrayOf(0.92f, 0.95f, 0.98f, 1.00f, 1.02f, 1.05f, 1.08f)
+                        floatArrayOf(0.96f, 0.98f, 1.00f, 1.02f, 1.03f)
                     } else {
                         floatArrayOf(0.86f, 0.91f, 0.96f, 1.00f, 1.05f, 1.10f, 1.15f, 1.20f, 1.25f)
                     }
@@ -1961,31 +1942,32 @@ class DualZoomPipeline(
                             bestRelScale = s
                         }
                     }
-                    // Fine step around best coarse scale (+/- 0.015, +/- 0.030).
-                    val minS = if (alignPair < mainIndex) 0.92f else 0.82f
-                    val maxS = if (alignPair < mainIndex) 1.08f else 1.30f
-                    for (delta in floatArrayOf(-0.030f, -0.015f, 0.015f, 0.030f)) {
-                        val s = (bestRelScale + delta).coerceIn(minS, maxS)
-                        val candidate = scaleCentered(teleCopy, scaled, s)
-                        val sh = Imgproc.phaseCorrelate(ref, candidate, window, phaseResponse)
-                        if (phaseResponse[0] > bestResp) {
-                            bestResp = phaseResponse[0]
-                            bestShift = sh
-                            bestRelScale = s
+                    if (alignPair >= mainIndex) {
+                        // Fine step around best coarse scale (+/- 0.015, +/- 0.030) for 5x Tele.
+                        for (delta in floatArrayOf(-0.030f, -0.015f, 0.015f, 0.030f)) {
+                            val s = (bestRelScale + delta).coerceIn(0.82f, 1.30f)
+                            val candidate = scaleCentered(teleCopy, scaled, s)
+                            val sh = Imgproc.phaseCorrelate(ref, candidate, window, phaseResponse)
+                            if (phaseResponse[0] > bestResp) {
+                                bestResp = phaseResponse[0]
+                                bestShift = sh
+                                bestRelScale = s
+                            }
                         }
-                    }
-                    if (alignPair < mainIndex && bestResp < baseResp + 0.018) {
+                    } else if (bestResp < MIN_RESPONSE_SCALE_UW || bestResp < baseResp + 0.035) {
                         bestRelScale = 1.0f
+                        bestShift = baseShift
+                        bestResp = baseResp
                     }
                     bestScale = if (alignPair < mainIndex) {
-                        (curScaleFix * bestRelScale).coerceIn(0.92f, 1.08f)
+                        (curScaleFix * bestRelScale).coerceIn(0.96f, 1.03f)
                     } else {
                         (curScaleFix / bestRelScale).coerceIn(0.82f, 1.30f)
                     }
                 }
 
-                val dx = preShiftX + (bestShift.x / SMALL_W).toFloat()
-                val dy = preShiftY + (bestShift.y / SMALL_H).toFloat()
+                val dx = (bestShift.x / SMALL_W).toFloat()
+                val dy = (bestShift.y / SMALL_H).toFloat()
                 if (bestResp >= MIN_RESPONSE && abs(dx) <= MAX_SHIFT && abs(dy) <= MAX_SHIFT) {
                     val rawG0 = if (wideMeans[0] > 4f) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
                     val rawG1 = if (wideMeans[1] > 4f) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
@@ -2004,11 +1986,11 @@ class DualZoomPipeline(
                         var scaleJustChanged = false
                         if (needScaleCal) {
                             if (alignPair < mainIndex) {
-                                if (bestResp >= MIN_RESPONSE_SCALE_UW) {
+                                if (bestResp >= MIN_RESPONSE_SETTLED) {
                                     a.scaleCalSum += bestScale
                                     a.scaleCalSamples++
                                     if (a.scaleCalSamples >= 3) {
-                                        val avgScale = (a.scaleCalSum / a.scaleCalSamples).coerceIn(0.92f, 1.08f)
+                                        val avgScale = (a.scaleCalSum / a.scaleCalSamples).coerceIn(0.96f, 1.03f)
                                         scaleJustChanged = abs(avgScale - a.scaleFix) > 0.01f
                                         a.scaleFix = avgScale
                                         a.scaleCalibrated = true
@@ -2023,9 +2005,10 @@ class DualZoomPipeline(
                             }
                         }
                         // Outlier rejection: once aligned, ignore single-frame shift jumps > OUTLIER_JUMP
-                        // unless confirmed by 2 consecutive consistent measurements.
+                        // unless confirmed by 2 consecutive consistent measurements (or high-confidence
+                        // >= 0.42 peak when moving close to a near subject like a laptop/steering wheel).
                         val jump = hypot(dx - a.shiftX, dy - a.shiftY)
-                        if (!first && jump > OUTLIER_JUMP) {
+                        if (!first && jump > OUTLIER_JUMP && bestResp < 0.42) {
                             val agree = hypot(dx - a.pendingShiftX, dy - a.pendingShiftY) < OUTLIER_AGREE
                             if (agree) {
                                 a.pendingConfirmCount++
@@ -2040,7 +2023,8 @@ class DualZoomPipeline(
 
                         val k = when {
                             first -> 1f
-                            refreshing -> 0.55f
+                            refreshing -> 0.60f
+                            alignPair < mainIndex && smoothTeleMix >= 0.99f -> 0.65f
                             alignPair < mainIndex -> SETTLED_UW_SMOOTHING
                             else -> SMOOTHING
                         }
@@ -2159,19 +2143,19 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_FAST = 4L
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
-        const val ALIGN_EVERY_FRAMES_HIDDEN = 12L
-        const val ALIGN_EVERY_FRAMES_60 = 18L
+        const val ALIGN_EVERY_FRAMES_HIDDEN = 18L
+        const val ALIGN_EVERY_FRAMES_60 = 24L
         const val TELE_MIX_TAU_SEC = 0.068f
-        const val TELE_MIX_TAU_SEC_60 = 0.055f
-        const val LUMA_EVERY_FRAMES = 2L
-        const val LUMA_EVERY_FRAMES_60 = 4L
+        const val TELE_MIX_TAU_SEC_60 = 0.032f
+        const val LUMA_EVERY_FRAMES = 3L
+        const val LUMA_EVERY_FRAMES_60 = 6L
         const val TONE_SMOOTH_ALPHA = 0.030f
         const val HUD_UPDATE_NS = 180_000_000L
         const val SMALL_W = 96
         const val SMALL_H = 160
         val SMALL = Size(SMALL_W, SMALL_H)
-        const val ILLUM_W = 64
-        const val ILLUM_H = 112
+        const val ILLUM_W = 32
+        const val ILLUM_H = 56
         val ILLUM_SIZE = Size(ILLUM_W, ILLUM_H)
         const val HDR_METER_W = 32
         const val HDR_METER_H = 56
@@ -2184,7 +2168,7 @@ class DualZoomPipeline(
         const val MIN_RESPONSE = 0.14
         const val MIN_RESPONSE_SETTLED = 0.18
         const val MIN_RESPONSE_SCALE = 0.18
-        const val MIN_RESPONSE_SCALE_UW = 0.28
+        const val MIN_RESPONSE_SCALE_UW = 0.45
         const val MAX_SHIFT = 0.25f
         // Max shift applied directly to UW / Tele to lock their optical center onto 1x without drift.
         const val MAX_ANCHOR_SHIFT = 0.20f

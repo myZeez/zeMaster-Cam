@@ -476,7 +476,14 @@ class DualZoomPipeline(
                 refMat = Mat(SMALL_H, SMALL_W, CvType.CV_32F)
                 teleMat = Mat(SMALL_H, SMALL_W, CvType.CV_32F)
                 scaledMat = Mat(SMALL_H, SMALL_W, CvType.CV_32F)
-                window = Mat().also { Imgproc.createHanningWindow(it, org.opencv.core.Size(SMALL_W.toDouble(), SMALL_H.toDouble()), CvType.CV_32F) }
+                window = Mat().also {
+                    Imgproc.createHanningWindow(it, org.opencv.core.Size(SMALL_W.toDouble(), SMALL_H.toDouble()), CvType.CV_32F)
+                    if (targetFps >= 60) {
+                        // Sharpen center subject priority at 60fps so close subjects in the middle
+                        // of the frame win over distant background walls.
+                        org.opencv.core.Core.multiply(it, it, it)
+                    }
+                }
             }.onFailure { Log.w(TAG, "No tele alignment", it) }
         }
         applySurfaceFrameRate(preview)
@@ -780,10 +787,10 @@ class DualZoomPipeline(
     private fun renderPairFor(@Suppress("UNUSED_PARAMETER") zoom: Float): Int = pair
 
     private fun switchStartFor(p: Int): Float =
-        if (p >= mainIndex) SWITCH_START_TELE else SWITCH_START_UW
+        if (p >= mainIndex) SWITCH_START_TELE else if (targetFps >= 60) SWITCH_START_UW_60 else SWITCH_START_UW
 
     private fun switchEndFor(p: Int): Float =
-        if (p >= mainIndex) 1f else SWITCH_END_UW
+        if (p >= mainIndex) 1f else if (targetFps >= 60) SWITCH_END_UW_60 else SWITCH_END_UW
 
     /** Draws the picture at the display zoom, from the newest frame of each lens. */
     private fun render(fromCamera: Boolean, preview: Boolean) {
@@ -924,7 +931,16 @@ class DualZoomPipeline(
         lastUwBoost = if (!isDual) {
             if (effective1xZoom < 0.98f) 1f else 0f
         } else if (rPair < mainIndex) {
-            (1f - params.teleMix).coerceIn(0f, 1f)
+            if (targetFps >= 60) {
+                // Glide UW tone/detail smoothly across the entire 0.62x..0.95x zoom travel so
+                // contrast & vibrance never pop abruptly during the crisp 0.86..0.95x crossfade.
+                val spanStart = stops[rPair] * 1.03f
+                val spanEnd = stops[rPair + 1] * SWITCH_END_UW_60
+                (1f - smoothstep(((zoom - spanStart) / (spanEnd - spanStart).coerceAtLeast(0.05f)).coerceIn(0f, 1f))) *
+                    (1f - params.teleMix)
+            } else {
+                (1f - params.teleMix).coerceIn(0f, 1f)
+            }
         } else {
             0f
         }
@@ -2148,7 +2164,10 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_HIDDEN = 18L
         const val ALIGN_EVERY_FRAMES_60 = 24L
         const val TELE_MIX_TAU_SEC = 0.068f
-        const val TELE_MIX_TAU_SEC_60 = 0.068f
+        // Zero trailing ghost lag at 60fps: smootherstep(0.86..0.95) is already C2-smooth, so a
+        // crisp 12ms tau prevents 50/50 double-vision ("berbayang") from lingering after zoom slows
+        // or below 0.86x where 1x would shrink into an inner floating box.
+        const val TELE_MIX_TAU_SEC_60 = 0.012f
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 6L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -2188,7 +2207,7 @@ class DualZoomPipeline(
         const val SWITCH_START_UW = 0.78f
         const val SWITCH_END_UW = 0.96f
         const val SWITCH_START_UW_60 = 0.86f
-        const val SWITCH_END_UW_60 = 0.995f
+        const val SWITCH_END_UW_60 = 0.95f
         const val SWITCH_START_TELE = 0.80f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele
@@ -2513,7 +2532,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         float pixelDark = 1.0 - smoothstep(0.05, 0.54, ySrgb);
         float shdWeight = mix(pixelDark, localDark, 0.45);
         float blackProtect = smoothstep(0.008, 0.048, ySrgb);
-        float shdStops = (uShadowLift * mix(1.15, 0.92, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
+        float shdStops = (uShadowLift * mix(1.08, 1.00, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
 
         float hiWeight = smoothstep(0.58, 0.92, ySrgb) * (1.0 - smoothstep(0.96, 1.0, ySrgb) * 0.35);
         float hiPull = clamp(uToneA.x * 0.28 + max(0.0, uHiCompress - 0.14) * (0.14 + uwBoost * 0.16), -0.25, 0.42);
@@ -2533,7 +2552,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         // Relax MediaTek ISP's steep dark-end contrast dynamically as uEvPull deepens, ONLY in the
         // foreground (1 - regionHi*0.75) so shadows stay natural & open while sky clouds stay crisp!
         float ettrRelaxBoost = clamp(uEvPull * 0.085, 0.0, 0.12) * (1.0 - regionHi * 0.75);
-        float hdrRelax = clamp(mix(0.09, 0.025, uwBoost) + ettrRelaxBoost - uToneA.z * 0.24, -0.24, 0.38);
+        float hdrRelax = clamp(mix(0.085, 0.045, uwBoost) + ettrRelaxBoost - uToneA.z * 0.24, -0.24, 0.38);
         float hdrToe = clamp(mix(0.035, 0.012, uwBoost) + clamp(uEvPull * 0.025, 0.0, 0.035) * (1.0 - regionHi) + uToneA.y * 0.06, -0.05, 0.16);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
@@ -2555,7 +2574,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
     float sat = (mx - mn) / max(mx, 0.001);
     float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.28);
     float uwBoostC = clamp(uToneB.z, 0.0, 1.0);
-    float uwVibrance = uwBoostC * (0.10 + (1.0 - sat) * 0.15);
+    float uwVibrance = uwBoostC * (0.07 + (1.0 - sat) * 0.11);
     float satGain = clamp((1.0 + uwVibrance + uToneA.w * 0.30) * neonGuard, 0.40, 1.38);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
@@ -2844,7 +2863,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         float pixelDark = 1.0 - smoothstep(0.05, 0.54, ySrgb);
         float shdWeight = mix(pixelDark, localDark, 0.45);
         float blackProtect = smoothstep(0.008, 0.048, ySrgb);
-        float shdStops = (uShadowLift * mix(1.15, 0.92, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
+        float shdStops = (uShadowLift * mix(1.08, 1.00, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
 
         float hiWeight = smoothstep(0.58, 0.92, ySrgb) * (1.0 - smoothstep(0.96, 1.0, ySrgb) * 0.35);
         float hiPull = clamp(uToneA.x * 0.28 + max(0.0, uHiCompress - 0.14) * (0.14 + uwBoost * 0.16), -0.25, 0.42);
@@ -2879,7 +2898,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
     float sat = (mx - mn) / max(mx, 0.001);
     float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.28);
     float uwBoostC = clamp(uToneB.z, 0.0, 1.0);
-    float uwVibrance = uwBoostC * (0.10 + (1.0 - sat) * 0.15);
+    float uwVibrance = uwBoostC * (0.07 + (1.0 - sat) * 0.11);
     float satGain = clamp((1.0 + uwVibrance + uToneA.w * 0.30) * neonGuard, 0.40, 1.38);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));

@@ -706,6 +706,88 @@ class CameraController(context: Context) {
     }
 
     /**
+     * Factory-calibrated dimensionless horizontal pinhole focal ratio `f_x / sensorWidth` for a
+     * physical camera, preferring laser-calibrated `LENS_INTRINSIC_CALIBRATION` (like iPhone's
+     * `AVCaptureCameraCalibrationData.intrinsicMatrix`) with physical `focalMm / sensorWidthMm` fallback.
+     */
+    private fun normalizedSensorFocalWidth(chars: CameraCharacteristics): Float? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val intr = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+            val preW = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)?.width() ?: 0
+            } else {
+                0
+            }
+            val actW = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width() ?: 0
+            if (intr != null && intr.size >= 3 && intr[0] > 100f && (preW > 100 || actW > 100)) {
+                val cx = intr[2]
+                val refW = when {
+                    preW > 100 && actW > 100 && cx > 50f ->
+                        if (kotlin.math.abs(cx - preW * 0.5f) <= kotlin.math.abs(cx - actW * 0.5f)) preW else actW
+                    preW > 100 -> preW
+                    else -> actW
+                }
+                val ratio = intr[0] / refW.toFloat()
+                if (ratio in 0.18f..12.0f) return ratio
+            }
+        }
+        val focalMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        val physW = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width
+        if (focalMm != null && physW != null && focalMm > 0.5f && physW > 0.5f) {
+            val ratio = focalMm / physW
+            if (ratio in 0.18f..12.0f) return ratio
+        }
+        return null
+    }
+
+    /**
+     * Exact factory optical scale correction (`trueFocalRatio / nominalStopRatio`) between two
+     * physical sensors (e.g. Xiaomi 15T Pro UW `0.42545` / Main `0.65777` = `0.6468x` vs nominal
+     * `0.60x` -> `1.0780f`), eliminating magnification jumps across dual-stream lens switches.
+     */
+    fun pairOpticalScalePrior(
+        widePhysicalId: String,
+        telePhysicalId: String,
+        wideNominalStop: Float,
+        teleNominalStop: Float,
+    ): Float = runCatching {
+        val fWide = normalizedSensorFocalWidth(cameraManager.getCameraCharacteristics(widePhysicalId)) ?: return 1f
+        val fTele = normalizedSensorFocalWidth(cameraManager.getCameraCharacteristics(telePhysicalId)) ?: return 1f
+        val trueRatio = fWide / fTele
+        val nominalRatio = (wideNominalStop / teleNominalStop.coerceAtLeast(0.01f)).coerceAtLeast(0.01f)
+        val prior = (trueRatio / nominalRatio).coerceIn(0.85f, 1.25f)
+        Log.d(
+            TAG,
+            String.format(
+                java.util.Locale.US,
+                "Optical calibration [%s->%s]: fWide=%.5f fTele=%.5f trueRatio=%.4f nominal=%.4f scalePrior=%.4f",
+                widePhysicalId,
+                telePhysicalId,
+                fWide,
+                fTele,
+                trueRatio,
+                nominalRatio,
+                prior,
+            ),
+        )
+        prior
+    }.getOrDefault(1f)
+
+    /** Physical 3D baseline distance (meters) between two rear sensors from `LENS_POSE_TRANSLATION`. */
+    fun pairBaselineMeters(widePhysicalId: String, telePhysicalId: String): Float = runCatching {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return 0.025f
+        val wPose = cameraManager.getCameraCharacteristics(widePhysicalId)
+            .get(CameraCharacteristics.LENS_POSE_TRANSLATION)
+        val tPose = cameraManager.getCameraCharacteristics(telePhysicalId)
+            .get(CameraCharacteristics.LENS_POSE_TRANSLATION)
+        if (wPose != null && tPose != null && wPose.size >= 2 && tPose.size >= 2) {
+            val b = kotlin.math.hypot(wPose[0] - tPose[0], wPose[1] - tPose[1])
+            if (b in 0.004f..0.075f) return b
+        }
+        0.025f
+    }.getOrDefault(0.025f)
+
+    /**
      * Zooming out onto a wider lens: this HAL only brings it up once asked for a view the current
      * lens can't give, then sends no frames while it starts. Mid-animation that reads as a stall
      * and a jump (measured +47% in one frame from 1x). So go to [zoom], just past the switch,
@@ -1214,12 +1296,22 @@ class CameraController(context: Context) {
             }
             lastIso = result.get(CaptureResult.SENSOR_SENSITIVITY)
             lastExposureNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-            lastFocusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            val logicalFocus = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
+            lastFocusDiopters = if (logicalFocus != null && logicalFocus > 0f) {
+                logicalFocus
+            } else if (dualSession && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                mainPhysicalId?.let { pid ->
+                    total.physicalCameraTotalResults[pid]?.get(CaptureResult.LENS_FOCUS_DISTANCE)
+                } ?: logicalFocus
+            } else {
+                logicalFocus
+            }
             val wbGains = result.get(CaptureResult.COLOR_CORRECTION_GAINS)
             val estKelvin = wbGains?.let { capabilities.whiteBalance?.estimateKelvin(it) }
             telemetry?.let { t ->
                 lastIso?.let { t.iso = it }
                 lastExposureNs?.let { t.exposureNs = it }
+                lastFocusDiopters?.let { t.focusDiopters = it }
                 estKelvin?.let { t.kelvin = it }
                 if (wbGains != null) {
                     t.rGain = wbGains.red

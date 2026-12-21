@@ -26,6 +26,7 @@ class VideoTelemetry {
 
     @Volatile var iso: Int = 0
     @Volatile var exposureNs: Long = 0L
+    @Volatile var focusDiopters: Float = 0.5f
     @Volatile var evPull: Float = 0f
     @Volatile var kelvin: Int = 0
     @Volatile var rGain: Float = 1f

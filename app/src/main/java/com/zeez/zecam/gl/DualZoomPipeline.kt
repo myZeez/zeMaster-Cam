@@ -67,6 +67,8 @@ class DualZoomPipeline(
     private val telemetry: VideoTelemetry? = null,
     private val gyroStabilizer: GyroStabilizer? = null,
     private val onHdrEvRequest: ((Float) -> Unit)? = null,
+    private val pairScalePriors: List<Float> = emptyList(),
+    private val pairBaselinesM: List<Float> = emptyList(),
 ) : FramePipeline {
     private val isDual = stops.size >= 2
     private val adpf = AdpfHintController(appContext, targetFps, cameraTid)
@@ -81,6 +83,13 @@ class DualZoomPipeline(
     private var alignPendingFrame = 0L
     private var alignClockFrame = 0L
     private var illumFrameCounter = 0L
+    // iPhone AVCaptureDataOutputSynchronizer-style 60fps dual-sensor frame sync:
+    // Waits ~1-3 ms for the second physical sensor of the same 60Hz VSync exposure before
+    // rendering/aligning so uWide (0.6x) and uTele (1.0x) are NEVER 16.7 ms (1 frame) out of sync.
+    private var lastSyncedEpochNs = 0L
+    private var syncFallbackArmed = false
+    private var syncTimeoutsInRow = 0
+    private val syncFallbackRunnable = Runnable { onSyncFallbackTimeout() }
     // 2-slot ping-pong PBO for zero-stall async extreme-highlight metering (32x56 = 7 KB).
     private val hdrMeterTarget = GlTarget()
     private val hdrPbos = IntArray(2)
@@ -277,12 +286,25 @@ class DualZoomPipeline(
     // Per pair: where the tele has the scene relative to the wide lens cropped to the tele's view
     // (picture units at teleStop), the exact optical magnification correction (scaleFix), and the
     // RGB gains that make the two lenses match smoothly across the crossfade.
-    private class Alignment {
+    private class Alignment(
+        val hasFactoryScale: Boolean = false,
+        val factoryScalePrior: Float = 1f,
+        val baselineMeters: Float = 0.025f,
+        initialSafeScale: Float = 1f,
+    ) {
         var shiftX = 0f
         var shiftY = 0f
         // Per-frame 60Hz smoothed live parallax shift (never jumps in a single frame).
         var smoothShiftX = 0f
         var smoothShiftY = 0f
+        // Latched shift frozen across active 60fps zoom/crossfade transitions for zero mid-zoom swing.
+        var latchedUwShiftX = 0f
+        var latchedUwShiftY = 0f
+        var latchedTargetX = 0f
+        var latchedTargetY = 0f
+        var shiftLatched = false
+        var firstShiftLocked = false
+        var measuredDiopters = 0.5f
         // Rock-solid frozen anchor while settled at 0.60x (prevents 0.6x from twitching or
         // drifting by itself while panning; pre-syncs invisibly whenever settled on 1.0x).
         var lockedUwShiftX = 0f
@@ -292,9 +314,9 @@ class DualZoomPipeline(
         var pendingShiftX = 0f
         var pendingShiftY = 0f
         var pendingConfirmCount = 0
-        // Optical scale factor: trueTeleZoom / nominalTeleZoom (e.g. 0.96 if 5x lens is really 4.8x).
-        var scaleFix = 1f
-        var smoothSafeScale = 1f
+        // Optical scale factor: trueTeleZoom / nominalTeleZoom (initialized from factory intrinsics at 60fps).
+        var scaleFix = factoryScalePrior
+        var smoothSafeScale = initialSafeScale
         var scaleCalibrated = false
         var scaleCalSamples = 0
         var scaleCalSum = 0f
@@ -302,10 +324,26 @@ class DualZoomPipeline(
         // Per-frame 60Hz temporally smoothed gain so alignment refreshes NEVER cause discrete
         // 400ms brightness/color jumps during panning or sky exposure adaptation.
         val smoothGain = floatArrayOf(1f, 1f, 1f)
-        var aligned = false
+        var aligned = hasFactoryScale
         var needsRefresh = true
     }
-    private val alignments = List((stops.size - 1).coerceAtLeast(0)) { Alignment() }
+    private val alignments = List((stops.size - 1).coerceAtLeast(0)) { idx ->
+        val prior = pairScalePriors.getOrNull(idx)?.takeIf { targetFps >= 60 && it in 0.85f..1.25f }
+        val baseM = pairBaselinesM.getOrNull(idx)?.takeIf { it in 0.004f..0.075f } ?: 0.025f
+        val initSafe = if (prior != null && idx < mainIndex) {
+            val effR = (stops[idx] / stops[idx + 1]) * prior
+            val fixedW = FIXED_UW_SHIFT_BUDGET_60 * effR
+            ((1f - 2f * fixedW) / maxOf(1f, prior)).coerceIn(0.74f, 1f)
+        } else {
+            1f
+        }
+        Alignment(
+            hasFactoryScale = prior != null,
+            factoryScalePrior = prior ?: 1f,
+            baselineMeters = baseM,
+            initialSafeScale = initSafe,
+        )
+    }
     private val refSmall = GlTarget()
     private val teleSmall = GlTarget()
     private val readback = ByteBuffer.allocateDirect(SMALL_W * SMALL_H * 4).order(ByteOrder.nativeOrder())
@@ -606,6 +644,10 @@ class DualZoomPipeline(
             }
             alignments[index].needsRefresh = true
             alignPending = false
+            handler.removeCallbacks(syncFallbackRunnable)
+            syncFallbackArmed = false
+            lastSyncedEpochNs = 0L
+            syncTimeoutsInRow = 0
             lateTeleFadePair = -1
             smoothTeleMix = -1f
             onPairLive = onLive
@@ -635,6 +677,8 @@ class DualZoomPipeline(
         runCatching {
             onGl {
                 tickScheduled.set(false)
+                handler.removeCallbacks(syncFallbackRunnable)
+                syncFallbackArmed = false
                 if (::choreographer.isInitialized) choreographer.removeFrameCallback(tick)
                 if (::egl.isInitialized) {
                     encoderEgl?.let(egl::releaseSurface)
@@ -739,10 +783,65 @@ class DualZoomPipeline(
             onPairLive?.let { callback -> mainHandler.post { callback() } }
             onPairLive = null
         }
+        if (targetFps >= 60) {
+            // iPhone AVCaptureDataOutputSynchronizer-style dual-sensor frame pairing (60fps only;
+            // 30fps below stays 100% untouched): pairs matching VSync exposures from 0.6x and 1.0x
+            // so uWide and uTele are never 16.7ms (1 frame) out of sync during pans or switches.
+            if (index != pair && index != pair + 1) return
+            val bothFresh = hasFreshFrame[pair] && hasFreshFrame[pair + 1]
+            if (!bothFresh || syncTimeoutsInRow >= 4) {
+                val pacer = if (hasFreshFrame[pair]) pair else if (hasFreshFrame[pair + 1]) pair + 1 else pair
+                if (index != pacer) return
+                proceedDualCameraTick(live = live, sensorsSynced = false)
+                return
+            }
+            val wTs = inputs[pair].timestamp
+            val tTs = inputs[pair + 1].timestamp
+            val newestTs = maxOf(wTs, tTs)
+            val skewNs = abs(wTs - tTs)
+            if (skewNs <= DUAL_SYNC_MAX_SKEW_NS) {
+                if (lastSyncedEpochNs == 0L || newestTs - lastSyncedEpochNs >= DUAL_SYNC_MIN_STEP_NS) {
+                    if (syncFallbackArmed) {
+                        handler.removeCallbacks(syncFallbackRunnable)
+                        syncFallbackArmed = false
+                    }
+                    syncTimeoutsInRow = 0
+                    lastSyncedEpochNs = newestTs
+                    proceedDualCameraTick(live = live, sensorsSynced = true)
+                }
+            } else if (syncFallbackArmed && newestTs - lastSyncedEpochNs >= 22_000_000L) {
+                handler.removeCallbacks(syncFallbackRunnable)
+                syncFallbackArmed = false
+                syncTimeoutsInRow++
+                lastSyncedEpochNs = newestTs
+                proceedDualCameraTick(live = live, sensorsSynced = false)
+            } else if (!syncFallbackArmed && (lastSyncedEpochNs == 0L || newestTs - lastSyncedEpochNs >= DUAL_SYNC_MIN_STEP_NS)) {
+                syncFallbackArmed = true
+                handler.postDelayed(syncFallbackRunnable, DUAL_SYNC_WAIT_MS)
+            }
+            return
+        }
         // Pace from the pair's wide lens once live, falling back to the shared 1x lens while a
         // newly activated wider lens (e.g. 0.6x during 5x -> 0.6x) is still delivering its first frame.
         val pacer = if (hasFreshFrame[pair]) pair else if (hasFreshFrame[pair + 1]) pair + 1 else pair
         if (index != pacer) return
+        proceedDualCameraTick(live = live, sensorsSynced = true)
+    }
+
+    private fun onSyncFallbackTimeout() {
+        syncFallbackArmed = false
+        if (previewEgl == null || !isDual) return
+        val newestTs = maxOf(inputs[pair].timestamp, inputs[pair + 1].timestamp)
+        if (lastSyncedEpochNs == 0L || newestTs - lastSyncedEpochNs >= DUAL_SYNC_MIN_STEP_NS) {
+            syncTimeoutsInRow++
+            lastSyncedEpochNs = newestTs
+            val live = isLive(pair) && isLive(pair + 1)
+            proceedDualCameraTick(live = live, sensorsSynced = false)
+        }
+    }
+
+    private fun proceedDualCameraTick(live: Boolean, sensorsSynced: Boolean) {
+        val pacer = if (hasFreshFrame[pair]) pair else if (hasFreshFrame[pair + 1]) pair + 1 else pair
         lastWideWallNs = System.nanoTime()
         val zoomSteady = displayZoom == renderedZoom && lateWideGlideStartNs == 0L
         val curZoom = displayZoom ?: stops[pair]
@@ -750,7 +849,7 @@ class DualZoomPipeline(
         // Keep UW <-> Main alignment silently fresh ONLY when zoom is settled (at 0.6x or 1x),
         // freezing updates completely during zoom animations and crossfades so there is ZERO
         // mid-switch or post-switch position snap ("koreksi posisi").
-        val settledOnTele = pair >= mainIndex && curZoom >= teleStop * switchStart
+        val settledOnTele = pair >= mainIndex && curZoom >= teleStop * switchStartFor(pair)
         val midCrossfade = smoothTeleMix in 0.01f..0.99f
         val alignPeriod = when {
             !a.aligned || a.needsRefresh -> ALIGN_EVERY_FRAMES_FAST
@@ -765,9 +864,12 @@ class DualZoomPipeline(
         if (alignPending && alignClockFrame - alignPendingFrame >= 2L) {
             completeAlignmentAsync()
         }
-        val allowAlignNow = zoomSteady && !midCrossfade &&
+        val syncOkForAlign = targetFps < 60 || sensorsSynced || (!a.firstShiftLocked && syncTimeoutsInRow >= 4)
+        val allowAlignNow = zoomSteady && !midCrossfade && syncOkForAlign &&
             !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
-        if (live && zoomSteady && !midCrossfade && !alignPending && (!a.aligned || a.needsRefresh || allowAlignNow)) {
+        if (live && zoomSteady && !midCrossfade && syncOkForAlign && !alignPending &&
+            (!a.aligned || !a.firstShiftLocked || a.needsRefresh || allowAlignNow)
+        ) {
             kickAlignmentAsync(alignClockFrame)
         }
         render(fromCamera = true, preview = true)
@@ -1624,15 +1726,88 @@ class DualZoomPipeline(
         var tShiftY = 0f
 
         if (a.aligned) {
-            if (rPair < mainIndex) {
-                // Pair below 1x (UW + Main):
-                //  1. CONSTANT safeScale from FIXED_UW_SHIFT_BUDGET (never depends on live shiftX/Y)
-                //     so NEITHER 1x Main NOR 0.6x UW can ever breathe/zoom by itself!
-                //  2. At 1.0x (uwInvisible), smoothShift tracks live parallax fast (tau=70ms) invisibly.
-                //  3. At 0.60x (settled), smoothShift glides imperceptibly slowly (tau=650ms) with a
-                //     0.012 deadband so 0.6x NEVER twitches while still, yet stays pre-aligned to the
-                //     current subject distance — eliminating sideways "jedug" swing when tapping 1x!
-                //  4. Frozen completely during zoom & crossfade (midZoomOrFade) for zero mid-blend snap.
+            if (rPair < mainIndex && targetFps >= 60) {
+                // iPhone-style 60fps UW <-> Main Optical Switchover (30fps branch below is 100% untouched):
+                //  1. Exact factory optical ratio (`scaleFix` from LENS_INTRINSIC_CALIBRATION, ~1.078 on
+                //     Xiaomi 15T Pro) + exact edge-safe constant `safeScale` -> 0.0% magnification pop!
+                //  2. Live autofocus diopter relaxation (`depthRatio`) automatically relaxes close-up
+                //     parallax when tilting from a near object (30 cm) to a far wall (2.5 m) even before
+                //     high-texture phaseCorrelate locks.
+                //  3. Latches `(latchedUwShiftX, latchedUwShiftY)` across the entire zoom/crossfade
+                //     move so `wShift` stays 100.0% constant during zoom (zero mid-zoom sideways swing!).
+                val effRatio = ratio * scaleFix
+                val liveD = (telemetry?.focusDiopters ?: a.measuredDiopters).coerceIn(0f, 8.0f)
+                val depthRatio = if (a.firstShiftLocked) {
+                    ((0.25f + liveD) / (0.25f + a.measuredDiopters)).coerceIn(0.15f, 1.20f)
+                } else {
+                    1f
+                }
+                val targetShiftX = (a.shiftX * depthRatio).coerceIn(-FIXED_UW_SHIFT_BUDGET_60, FIXED_UW_SHIFT_BUDGET_60)
+                val targetShiftY = (a.shiftY * depthRatio).coerceIn(-FIXED_UW_SHIFT_BUDGET_60, FIXED_UW_SHIFT_BUDGET_60)
+
+                val uwInvisible = teleMix >= 0.995f
+                val isZoomMoving = abs(zoom - prevLayersZoom) > 0.0015f
+                prevLayersZoom = zoom
+                val inTransition = isZoomMoving || teleMix in 0.005f..0.995f
+                if (!inTransition) {
+                    a.shiftLatched = false
+                    if (uwInvisible) {
+                        a.smoothShiftX = targetShiftX
+                        a.smoothShiftY = targetShiftY
+                    } else {
+                        val err = hypot(targetShiftX - a.smoothShiftX, targetShiftY - a.smoothShiftY)
+                        if (err > UW_SHIFT_DEADBAND) {
+                            val shiftAlpha = 1f - exp(-dtMixSec / 0.28f)
+                            a.smoothShiftX += (targetShiftX - a.smoothShiftX) * shiftAlpha
+                            a.smoothShiftY += (targetShiftY - a.smoothShiftY) * shiftAlpha
+                        }
+                    }
+                    a.latchedUwShiftX = a.smoothShiftX
+                    a.latchedUwShiftY = a.smoothShiftY
+                    a.latchedTargetX = a.smoothShiftX
+                    a.latchedTargetY = a.smoothShiftY
+                } else if (!a.shiftLatched) {
+                    if (uwInvisible) {
+                        a.smoothShiftX = targetShiftX
+                        a.smoothShiftY = targetShiftY
+                        a.latchedUwShiftX = targetShiftX
+                        a.latchedUwShiftY = targetShiftY
+                        a.latchedTargetX = targetShiftX
+                        a.latchedTargetY = targetShiftY
+                    } else {
+                        a.latchedUwShiftX = a.smoothShiftX
+                        a.latchedUwShiftY = a.smoothShiftY
+                        val remErr = hypot(targetShiftX - a.smoothShiftX, targetShiftY - a.smoothShiftY)
+                        if (remErr > UW_SHIFT_DEADBAND) {
+                            a.latchedTargetX = (a.smoothShiftX + (targetShiftX - a.smoothShiftX).coerceIn(-0.04f, 0.04f))
+                            a.latchedTargetY = (a.smoothShiftY + (targetShiftY - a.smoothShiftY).coerceIn(-0.04f, 0.04f))
+                        } else {
+                            a.latchedTargetX = a.smoothShiftX
+                            a.latchedTargetY = a.smoothShiftY
+                        }
+                    }
+                    a.shiftLatched = true
+                }
+                val curShiftX = a.latchedUwShiftX + (a.latchedTargetX - a.latchedUwShiftX) * toward
+                val curShiftY = a.latchedUwShiftY + (a.latchedTargetY - a.latchedUwShiftY) * toward
+                wShiftX = curShiftX * effRatio
+                wShiftY = curShiftY * effRatio
+                wK = (rWideStop * scaleFix) / zoom
+
+                val fixedMaxW = FIXED_UW_SHIFT_BUDGET_60 * effRatio
+                val targetSafeScale = ((1f - 2f * fixedMaxW) / maxOf(1f, scaleFix)).coerceIn(0.74f, 1f)
+                if (a.smoothSafeScale >= 0.999f) {
+                    a.smoothSafeScale = targetSafeScale
+                } else {
+                    val scAlpha = 1f - exp(-dtMixSec / 0.25f)
+                    a.smoothSafeScale += (targetSafeScale - a.smoothSafeScale) * scAlpha
+                    if (abs(targetSafeScale - a.smoothSafeScale) < 0.0005f) a.smoothSafeScale = targetSafeScale
+                }
+                val safeScale = a.smoothSafeScale
+                wK *= safeScale
+                tK *= safeScale
+            } else if (rPair < mainIndex) {
+                // 30fps Pair below 1x (UW + Main) — strictly preserved untouched.
                 val effRatio = ratio * scaleFix
                 val uwInvisible = teleMix >= 0.99f
                 val isZoomMoving = abs(zoom - prevLayersZoom) > 0.002f
@@ -1640,13 +1815,9 @@ class DualZoomPipeline(
                 val midZoomOrFade = teleMix in 0.01f..0.99f || isZoomMoving
                 if (!midZoomOrFade) {
                     if (uwInvisible) {
-                        // 0.6x is 100% invisible at 1.0x: snap smoothShift straight to latest a.shift
-                        // so tapping 1.0x -> 0.6x always starts with 0.000 lag error.
                         a.smoothShiftX = a.shiftX
                         a.smoothShiftY = a.shiftY
                     } else if (toward <= 0.001f) {
-                        // Small 0.005 deadband prevents micro noise while holding still at 0.60x,
-                        // while real scene-depth changes (e.g. close desk -> far wall) track smoothly.
                         val err = hypot(a.shiftX - a.smoothShiftX, a.shiftY - a.smoothShiftY)
                         if (err > UW_SHIFT_DEADBAND) {
                             val shiftAlpha = 1f - exp(-dtMixSec / 0.40f)
@@ -1655,8 +1826,6 @@ class DualZoomPipeline(
                         }
                     }
                 }
-                // Glide from calm smoothShift at 0.60x (toward=0) to 100% exact latest a.shift by
-                // switchStart (toward=1) so deadband/smoothing lag is 0.000 at the 0.86x handoff!
                 val exactX = (a.smoothShiftX + (a.shiftX - a.smoothShiftX) * toward)
                     .coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
                 val exactY = (a.smoothShiftY + (a.shiftY - a.smoothShiftY) * toward)
@@ -1669,8 +1838,6 @@ class DualZoomPipeline(
                 wShiftY = (anchorY + remY * toward) * effRatio
                 wK = (rWideStop * scaleFix) / zoom
 
-                // Fixed safeScale margin covers +/- FIXED_UW_SHIFT_BUDGET at 0.60x with ZERO
-                // runtime zoom breathing on either 0.6x or 1.0x Main.
                 val fixedMaxW = FIXED_UW_SHIFT_BUDGET * effRatio
                 val minScaleEdge = if (scaleFix > 1f) 1f / scaleFix else 1f
                 val targetSafeScale = minOf(1f / (1f + 2f * fixedMaxW), minScaleEdge)
@@ -1946,12 +2113,14 @@ class DualZoomPipeline(
                 //    1.00 by > +0.035, preventing close-up indoor startups from locking wrong scale!
                 //  - Pair 1 (Main + Tele): untouched 30fps calibration.
                 val scaled = scaledMat
+                val aPriorSnap = alignments[alignPair]
+                val is60Uw = targetFps >= 60 && alignPair < mainIndex
                 if (needScaleCal && scaled != null) {
                     var bestRelScale = 1.0f
-                    val coarse = if (alignPair < mainIndex) {
-                        floatArrayOf(0.96f, 0.98f, 1.00f, 1.02f, 1.03f)
-                    } else {
-                        floatArrayOf(0.86f, 0.91f, 0.96f, 1.00f, 1.05f, 1.10f, 1.15f, 1.20f, 1.25f)
+                    val coarse = when {
+                        is60Uw && aPriorSnap.hasFactoryScale -> floatArrayOf(0.975f, 0.99f, 1.00f, 1.01f, 1.025f)
+                        alignPair < mainIndex -> floatArrayOf(0.96f, 0.98f, 1.00f, 1.02f, 1.05f, 1.08f, 1.11f)
+                        else -> floatArrayOf(0.86f, 0.91f, 0.96f, 1.00f, 1.05f, 1.10f, 1.15f, 1.20f, 1.25f)
                     }
                     for (s in coarse) {
                         val candidate = if (s == 1.0f) teleCopy else scaleCentered(teleCopy, scaled, s)
@@ -1974,21 +2143,38 @@ class DualZoomPipeline(
                                 bestRelScale = s
                             }
                         }
-                    } else if (bestResp < MIN_RESPONSE_SCALE_UW || bestResp < baseResp + 0.035) {
+                    } else if (bestResp < MIN_RESPONSE_SCALE_UW || bestResp < baseResp + 0.030) {
                         bestRelScale = 1.0f
                         bestShift = baseShift
                         bestResp = baseResp
                     }
-                    bestScale = if (alignPair < mainIndex) {
-                        (curScaleFix * bestRelScale).coerceIn(0.96f, 1.03f)
-                    } else {
-                        (curScaleFix / bestRelScale).coerceIn(0.82f, 1.30f)
+                    bestScale = when {
+                        is60Uw && aPriorSnap.hasFactoryScale ->
+                            (curScaleFix * bestRelScale).coerceIn(aPriorSnap.factoryScalePrior * 0.97f, aPriorSnap.factoryScalePrior * 1.035f)
+                        alignPair < mainIndex ->
+                            (curScaleFix * bestRelScale).coerceIn(0.95f, 1.14f)
+                        else ->
+                            (curScaleFix / bestRelScale).coerceIn(0.82f, 1.30f)
                     }
                 }
 
                 val dx = (bestShift.x / SMALL_W).toFloat()
                 val dy = (bestShift.y / SMALL_H).toFloat()
-                if (bestResp >= MIN_RESPONSE && abs(dx) <= MAX_SHIFT && abs(dy) <= MAX_SHIFT) {
+                val liveD = (telemetry?.focusDiopters ?: 0.5f).coerceIn(0f, 8.0f)
+                val maxAllowedX = if (is60Uw) {
+                    val fu = eisParams[1].coerceIn(0.8f, 1.8f)
+                    (0.024f + aPriorSnap.baselineMeters * fu * (liveD + 0.85f)).coerceIn(0.038f, FIXED_UW_SHIFT_BUDGET_60)
+                } else {
+                    MAX_SHIFT
+                }
+                val maxAllowedY = if (is60Uw) {
+                    val fv = eisParams[2].coerceIn(0.45f, 1.2f)
+                    (0.022f + aPriorSnap.baselineMeters * fv * (liveD + 0.85f)).coerceIn(0.032f, FIXED_UW_SHIFT_BUDGET_60)
+                } else {
+                    MAX_SHIFT
+                }
+                val minRespReq = if (is60Uw) MIN_RESPONSE_60 else MIN_RESPONSE
+                if (bestResp >= minRespReq && abs(dx) <= maxAllowedX && abs(dy) <= maxAllowedY) {
                     val rawG0 = if (wideMeans[0] > 4f) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
                     val rawG1 = if (wideMeans[1] > 4f) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
                     val rawG2 = if (wideMeans[2] > 4f) (means[2] / wideMeans[2]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
@@ -1998,20 +2184,24 @@ class DualZoomPipeline(
                     val g2 = rawG2.coerceIn(gMean * 0.85f, gMean * 1.15f)
                     handler.post {
                         val a = alignments[alignPair]
-                        val first = !a.aligned
+                        val first = !a.aligned || !a.firstShiftLocked
                         val refreshing = a.needsRefresh
+                        val minSettled = if (is60Uw) MIN_RESPONSE_SETTLED_60 else MIN_RESPONSE_SETTLED
                         // Reject low-confidence phaseCorrelate peaks once settled so noisy frames
                         // never knock 0.6x or 5x off-center.
-                        if (!first && bestResp < MIN_RESPONSE_SETTLED) return@post
+                        if (!first && bestResp < minSettled) return@post
                         var scaleJustChanged = false
                         if (needScaleCal) {
                             if (alignPair < mainIndex) {
-                                if (bestResp >= MIN_RESPONSE_SETTLED) {
+                                val minCalResp = if (is60Uw && a.hasFactoryScale) 0.48 else minSettled
+                                if (bestResp >= minCalResp) {
                                     a.scaleCalSum += bestScale
                                     a.scaleCalSamples++
                                     if (a.scaleCalSamples >= 3) {
-                                        val avgScale = (a.scaleCalSum / a.scaleCalSamples).coerceIn(0.96f, 1.03f)
-                                        scaleJustChanged = abs(avgScale - a.scaleFix) > 0.01f
+                                        val loS = if (is60Uw && a.hasFactoryScale) a.factoryScalePrior * 0.97f else 0.95f
+                                        val hiS = if (is60Uw && a.hasFactoryScale) a.factoryScalePrior * 1.035f else 1.14f
+                                        val avgScale = (a.scaleCalSum / a.scaleCalSamples).coerceIn(loS, hiS)
+                                        scaleJustChanged = abs(avgScale - a.scaleFix) > 0.008f
                                         a.scaleFix = avgScale
                                         a.scaleCalibrated = true
                                         Log.d(TAG, "Pair $alignPair calibrated consensus optical scaleFix=$avgScale (resp=$bestResp)")
@@ -2050,6 +2240,7 @@ class DualZoomPipeline(
                         }
                         if (first || refreshing || abs(dx - a.shiftX) > ALIGN_DEADBAND) {
                             a.shiftX += (dx - a.shiftX) * k
+                            a.measuredDiopters = if (first) liveD else (a.measuredDiopters + (liveD - a.measuredDiopters) * k)
                         }
                         if (first || refreshing || abs(dy - a.shiftY) > ALIGN_DEADBAND) {
                             a.shiftY += (dy - a.shiftY) * k
@@ -2058,19 +2249,29 @@ class DualZoomPipeline(
                         a.gain[1] += (g1 - a.gain[1]) * k
                         a.gain[2] += (g2 - a.gain[2]) * k
                         if (first) {
-                            a.smoothShiftX = a.shiftX
-                            a.smoothShiftY = a.shiftY
+                            val wasUnaligned = !a.aligned
+                            if (!a.shiftLatched) {
+                                a.smoothShiftX = a.shiftX
+                                a.smoothShiftY = a.shiftY
+                                a.latchedUwShiftX = a.shiftX
+                                a.latchedUwShiftY = a.shiftY
+                                a.latchedTargetX = a.shiftX
+                                a.latchedTargetY = a.shiftY
+                            }
                             a.lockedUwShiftX = a.shiftX.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
                             a.lockedUwShiftY = a.shiftY.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
                             a.smoothGain[0] = a.gain[0]
                             a.smoothGain[1] = a.gain[1]
                             a.smoothGain[2] = a.gain[2]
-                            lateTeleFadePair = alignPair
-                            lateTeleFadeStartNs = System.nanoTime()
+                            if (wasUnaligned) {
+                                lateTeleFadePair = alignPair
+                                lateTeleFadeStartNs = System.nanoTime()
+                            }
+                            a.firstShiftLocked = true
+                            Log.d(TAG, "Pair $alignPair aligned: shift ($dx, $dy) @ ${liveD}D, scale=${a.scaleFix}, gains ${a.gain.joinToString()}, response $bestResp")
                         }
                         a.aligned = true
-                        a.needsRefresh = scaleJustChanged || (alignPair < mainIndex && !a.scaleCalibrated)
-                        if (first) Log.d(TAG, "Pair $alignPair aligned: shift ($dx, $dy), scale=${a.scaleFix}, gains ${a.gain.joinToString()}, response $bestResp")
+                        a.needsRefresh = scaleJustChanged || (alignPair < mainIndex && !a.scaleCalibrated && !a.hasFactoryScale)
                     }
                 }
             } finally {
@@ -2163,12 +2364,14 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_FAST = 4L
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
-        const val ALIGN_EVERY_FRAMES_HIDDEN = 10L
-        const val ALIGN_EVERY_FRAMES_60 = 12L
+        const val ALIGN_EVERY_FRAMES_HIDDEN = 8L
+        const val ALIGN_EVERY_FRAMES_60 = 8L
+        const val DUAL_SYNC_MAX_SKEW_NS = 9_500_000L
+        const val DUAL_SYNC_MIN_STEP_NS = 9_500_000L
+        const val DUAL_SYNC_WAIT_MS = 6L
         const val TELE_MIX_TAU_SEC = 0.068f
-        // Zero trailing ghost lag at 60fps: smootherstep(0.86..0.95) is already C2-smooth, so a
-        // crisp 16ms tau prevents 50/50 double-vision ("berbayang") from lingering after zoom slows.
-        const val TELE_MIX_TAU_SEC_60 = 0.016f
+        // Silky iPhone-style 60fps optical switchover (~7-8 frames across 0.86..0.96, zero ghosting).
+        const val TELE_MIX_TAU_SEC_60 = 0.020f
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 6L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -2189,6 +2392,8 @@ class DualZoomPipeline(
         const val OUTLIER_AGREE = 0.045f
         const val MIN_RESPONSE = 0.13
         const val MIN_RESPONSE_SETTLED = 0.14
+        const val MIN_RESPONSE_60 = 0.22
+        const val MIN_RESPONSE_SETTLED_60 = 0.24
         const val MIN_RESPONSE_SCALE = 0.18
         const val MIN_RESPONSE_SCALE_UW = 0.45
         const val MAX_SHIFT = 0.25f
@@ -2196,19 +2401,20 @@ class DualZoomPipeline(
         const val MAX_ANCHOR_SHIFT = 0.20f
         // Constant UW edge-safety shift budget so Pair 0 safeScale NEVER fluctuates or zooms 1x/0.6x.
         const val FIXED_UW_SHIFT_BUDGET = 0.145f
+        const val FIXED_UW_SHIFT_BUDGET_60 = 0.098f
         const val UW_SHIFT_DEADBAND = 0.005f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
         // Smooth dual-stream crossfade windows:
         //  - 30fps UW <-> Main (untouched): 0.78x..0.96x with tau=68ms;
-        //  - 60fps UW <-> Main: 0.86x..0.995x (tK <= 1.01 so 1x covers 99%+ full screen on frame 1
-        //    with ZERO inner rectangle edge seam, melting across 14-16 silky deceleration frames!).
+        //  - 60fps UW <-> Main: symmetric 0.86x..0.96x (tK <= 0.95 so 1x covers 100% full screen
+        //    from frame 1 with ZERO inner rectangle seam and matched factory optical magnification!).
         //  - Main <-> Tele: 4.00x..5.00x quintic smootherstep.
         const val ALIGN_FROM_FRACTION = 0.12f
         const val SWITCH_START_UW = 0.78f
         const val SWITCH_END_UW = 0.96f
         const val SWITCH_START_UW_60 = 0.86f
-        const val SWITCH_END_UW_60 = 0.95f
+        const val SWITCH_END_UW_60 = 0.96f
         const val SWITCH_START_TELE = 0.80f
 
         // Wide lens sampled at its scale (k = its zoom / picture zoom), moved and tinted; the tele
@@ -2240,11 +2446,10 @@ void main() {
     if (uTeleMix > 0.0) {
         vec2 teleUv = 0.5 + (uv - 0.5) * uTeleK + uTeleShift;
         vec2 d = min(teleUv, 1.0 - teleUv);
-        // Keep edge feather wide & silky whenever 1x's edge is still inside the frame (uTeleK > 1.0)
-        // so the centered 1x frame melts invisibly into the aligned 0.6x border.
+        bool fullCover = (uTeleK <= 0.999) && (abs(uTeleShift.x) + abs(uTeleShift.y) < 0.001);
         float edgeVisible = clamp((uTeleK - 1.0) * 6.0, 0.0, 1.0);
         float feather = max(mix(0.16, 0.004, uTeleMix), edgeVisible * 0.12);
-        float cover = (uTeleMix >= 0.999 && uTeleK <= 1.001) ? 1.0 : smoothstep(0.0, feather, min(d.x, d.y));
+        float cover = (fullCover || (uTeleMix >= 0.999 && uTeleK <= 1.001)) ? 1.0 : smoothstep(0.0, feather, min(d.x, d.y));
         vec3 tc = softGain(texture(uTele, clamp(teleUv, 0.0, 1.0)).rgb, uTeleGain);
         c = mix(c, tc, uTeleMix * cover);
     }

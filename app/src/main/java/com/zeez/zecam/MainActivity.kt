@@ -1477,6 +1477,25 @@ class MainActivity : AppCompatActivity() {
                 if (dual) {
                         dualStops = stops
                         telemetry.targetFps = info.videoFps
+                        val scalePriors60 = if (wantDual60) {
+                            (0 until stops.size - 1).map { i ->
+                                camera.pairOpticalScalePrior(
+                                    stops[i].second,
+                                    stops[i + 1].second,
+                                    stops[i].first,
+                                    stops[i + 1].first,
+                                )
+                            }
+                        } else {
+                            emptyList()
+                        }
+                        val baselines60 = if (wantDual60) {
+                            (0 until stops.size - 1).map { i ->
+                                camera.pairBaselineMeters(stops[i].second, stops[i + 1].second)
+                            }
+                        } else {
+                            emptyList()
+                        }
                         val zoomer = DualZoomPipeline(
                             info.videoSize,
                             info.videoSize,
@@ -1488,6 +1507,8 @@ class MainActivity : AppCompatActivity() {
                             telemetry = telemetry,
                             gyroStabilizer = gyroStabilizer,
                             onHdrEvRequest = camera::setHdrAutoEvStops,
+                            pairScalePriors = scalePriors60,
+                            pairBaselinesM = baselines60,
                         )
                         framePipeline = zoomer
                         // Set OIS=OFF before starting dual session so 400 Hz 3D Quaternion EIS sees 1:1 motion.

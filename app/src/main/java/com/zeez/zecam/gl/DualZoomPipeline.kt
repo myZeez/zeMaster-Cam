@@ -478,11 +478,6 @@ class DualZoomPipeline(
                 scaledMat = Mat(SMALL_H, SMALL_W, CvType.CV_32F)
                 window = Mat().also {
                     Imgproc.createHanningWindow(it, org.opencv.core.Size(SMALL_W.toDouble(), SMALL_H.toDouble()), CvType.CV_32F)
-                    if (targetFps >= 60) {
-                        // Sharpen center subject priority at 60fps so close subjects in the middle
-                        // of the frame win over distant background walls.
-                        org.opencv.core.Core.multiply(it, it, it)
-                    }
                 }
             }.onFailure { Log.w(TAG, "No tele alignment", it) }
         }
@@ -1645,24 +1640,31 @@ class DualZoomPipeline(
                 val midZoomOrFade = teleMix in 0.01f..0.99f || isZoomMoving
                 if (!midZoomOrFade) {
                     if (uwInvisible) {
-                        val shiftAlpha = 1f - exp(-dtMixSec / 0.07f)
-                        a.smoothShiftX += (a.shiftX - a.smoothShiftX) * shiftAlpha
-                        a.smoothShiftY += (a.shiftY - a.smoothShiftY) * shiftAlpha
+                        // 0.6x is 100% invisible at 1.0x: snap smoothShift straight to latest a.shift
+                        // so tapping 1.0x -> 0.6x always starts with 0.000 lag error.
+                        a.smoothShiftX = a.shiftX
+                        a.smoothShiftY = a.shiftY
                     } else if (toward <= 0.001f) {
-                        // Deadband ignores micro phaseCorrelate noise while holding still at 0.60x;
-                        // only genuine subject-distance changes glide smoothly (tau=650ms, invisible!).
+                        // Small 0.005 deadband prevents micro noise while holding still at 0.60x,
+                        // while real scene-depth changes (e.g. close desk -> far wall) track smoothly.
                         val err = hypot(a.shiftX - a.smoothShiftX, a.shiftY - a.smoothShiftY)
                         if (err > UW_SHIFT_DEADBAND) {
-                            val shiftAlpha = 1f - exp(-dtMixSec / 0.65f)
+                            val shiftAlpha = 1f - exp(-dtMixSec / 0.40f)
                             a.smoothShiftX += (a.shiftX - a.smoothShiftX) * shiftAlpha
                             a.smoothShiftY += (a.shiftY - a.smoothShiftY) * shiftAlpha
                         }
                     }
                 }
-                val anchorX = a.smoothShiftX.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
-                val anchorY = a.smoothShiftY.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
-                val remX = a.smoothShiftX.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT) - anchorX
-                val remY = a.smoothShiftY.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT) - anchorY
+                // Glide from calm smoothShift at 0.60x (toward=0) to 100% exact latest a.shift by
+                // switchStart (toward=1) so deadband/smoothing lag is 0.000 at the 0.86x handoff!
+                val exactX = (a.smoothShiftX + (a.shiftX - a.smoothShiftX) * toward)
+                    .coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
+                val exactY = (a.smoothShiftY + (a.shiftY - a.smoothShiftY) * toward)
+                    .coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
+                val anchorX = exactX.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                val anchorY = exactY.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                val remX = exactX - anchorX
+                val remY = exactY - anchorY
                 wShiftX = (anchorX + remX * toward) * effRatio
                 wShiftY = (anchorY + remY * toward) * effRatio
                 wK = (rWideStop * scaleFix) / zoom
@@ -2161,13 +2163,12 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_FAST = 4L
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
-        const val ALIGN_EVERY_FRAMES_HIDDEN = 18L
-        const val ALIGN_EVERY_FRAMES_60 = 24L
+        const val ALIGN_EVERY_FRAMES_HIDDEN = 10L
+        const val ALIGN_EVERY_FRAMES_60 = 12L
         const val TELE_MIX_TAU_SEC = 0.068f
         // Zero trailing ghost lag at 60fps: smootherstep(0.86..0.95) is already C2-smooth, so a
-        // crisp 12ms tau prevents 50/50 double-vision ("berbayang") from lingering after zoom slows
-        // or below 0.86x where 1x would shrink into an inner floating box.
-        const val TELE_MIX_TAU_SEC_60 = 0.012f
+        // crisp 16ms tau prevents 50/50 double-vision ("berbayang") from lingering after zoom slows.
+        const val TELE_MIX_TAU_SEC_60 = 0.016f
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 6L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -2182,12 +2183,12 @@ class DualZoomPipeline(
         const val HDR_METER_H = 56
         val HDR_METER_SIZE = Size(HDR_METER_W, HDR_METER_H)
         const val SMOOTHING = 0.36f
-        const val SETTLED_UW_SMOOTHING = 0.42f
+        const val SETTLED_UW_SMOOTHING = 0.65f
         const val ALIGN_DEADBAND = 0.002f
-        const val OUTLIER_JUMP = 0.13f
-        const val OUTLIER_AGREE = 0.035f
-        const val MIN_RESPONSE = 0.14
-        const val MIN_RESPONSE_SETTLED = 0.18
+        const val OUTLIER_JUMP = 0.18f
+        const val OUTLIER_AGREE = 0.045f
+        const val MIN_RESPONSE = 0.13
+        const val MIN_RESPONSE_SETTLED = 0.14
         const val MIN_RESPONSE_SCALE = 0.18
         const val MIN_RESPONSE_SCALE_UW = 0.45
         const val MAX_SHIFT = 0.25f
@@ -2195,7 +2196,7 @@ class DualZoomPipeline(
         const val MAX_ANCHOR_SHIFT = 0.20f
         // Constant UW edge-safety shift budget so Pair 0 safeScale NEVER fluctuates or zooms 1x/0.6x.
         const val FIXED_UW_SHIFT_BUDGET = 0.145f
-        const val UW_SHIFT_DEADBAND = 0.012f
+        const val UW_SHIFT_DEADBAND = 0.005f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
         // Smooth dual-stream crossfade windows:

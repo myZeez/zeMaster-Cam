@@ -335,9 +335,10 @@ class DualZoomPipeline(
         val lateFading = lateTeleFadePair >= 0 && now - lateTeleFadeStartNs < LATE_TELE_FADE_NS
         val lateGliding = lateWideGlideStartNs != 0L
         val stalled = isDual && now - lastWideWallNs > stallNs
-        // At 60fps, camera sensor frames already arrive every 16.67ms; never let 120Hz Choreographer
-        // steal encode slots or double-render mid-transition (eliminates 36ms/7ms lens-switch stutter).
-        val allowDisplayTick = targetFps < 60
+        // At 60fps while recording, pace strictly from camera frames (60.0fps lock, zero encoder
+        // double-draws); in live viewfinder preview (not recording), allow 120Hz Choreographer
+        // zoom interpolation just like 30fps so tapping 0.6x <-> 1x is VSync-locked butter.
+        val allowDisplayTick = targetFps < 60 || encoderEgl == null
         if (lastOutNs != 0L && ((allowDisplayTick && (zoomMoved || lateFading || lateGliding)) || (encoderEgl != null && stalled))) {
             render(fromCamera = false, preview = allowDisplayTick && (zoomMoved || lateFading || lateGliding))
         }
@@ -354,7 +355,7 @@ class DualZoomPipeline(
 
     private fun startTicking() {
         if (!::choreographer.isInitialized) return
-        if (targetFps >= 60 && !(isDual && encoderEgl != null)) return
+        if (targetFps >= 60 && encoderEgl != null && !isDual) return
         if (tickScheduled.compareAndSet(false, true)) {
             if (Thread.currentThread() === thread) {
                 choreographer.postFrameCallback(tick)
@@ -779,10 +780,10 @@ class DualZoomPipeline(
     private fun renderPairFor(@Suppress("UNUSED_PARAMETER") zoom: Float): Int = pair
 
     private fun switchStartFor(p: Int): Float =
-        if (p >= mainIndex) SWITCH_START_TELE else if (targetFps >= 60) SWITCH_START_UW_60 else SWITCH_START_UW
+        if (p >= mainIndex) SWITCH_START_TELE else SWITCH_START_UW
 
     private fun switchEndFor(p: Int): Float =
-        if (p >= mainIndex) 1f else if (targetFps >= 60) SWITCH_END_UW_60 else SWITCH_END_UW
+        if (p >= mainIndex) 1f else SWITCH_END_UW
 
     /** Draws the picture at the display zoom, from the newest frame of each lens. */
     private fun render(fromCamera: Boolean, preview: Boolean) {
@@ -1616,37 +1617,38 @@ class DualZoomPipeline(
                 // Pair below 1x (UW + Main):
                 //  1. CONSTANT safeScale from FIXED_UW_SHIFT_BUDGET (never depends on live shiftX/Y)
                 //     so NEITHER 1x Main NOR 0.6x UW can ever breathe/zoom by itself!
-                //  2. When settled at 1.0x (teleMix >= 0.99, UW invisible), smoothShift & lockedUwShift
-                //     silently pre-lock onto the exact live close-up parallax (e.g. steering wheel).
-                //  3. When settled at 0.60x (toward == 0), UW uses frozen lockedUwShift so 0.6x NEVER
-                //     moves or twitches by itself!
-                //  4. During 0.63x..0.78x zoom-in (toward: 0 -> 1), UW glides invisibly from
-                //     lockedUwShift -> full live smoothShift so 0.6x & 1x overlap pixel-for-pixel!
+                //  2. At 1.0x (uwInvisible), smoothShift tracks live parallax fast (tau=70ms) invisibly.
+                //  3. At 0.60x (settled), smoothShift glides imperceptibly slowly (tau=650ms) with a
+                //     0.012 deadband so 0.6x NEVER twitches while still, yet stays pre-aligned to the
+                //     current subject distance — eliminating sideways "jedug" swing when tapping 1x!
+                //  4. Frozen completely during zoom & crossfade (midZoomOrFade) for zero mid-blend snap.
                 val effRatio = ratio * scaleFix
                 val uwInvisible = teleMix >= 0.99f
                 val isZoomMoving = abs(zoom - prevLayersZoom) > 0.002f
                 prevLayersZoom = zoom
                 val midZoomOrFade = teleMix in 0.01f..0.99f || isZoomMoving
-                // Update smoothShift ONLY when the update is 100% invisible on screen:
-                //  - at 1.0x (uwInvisible == true): 0.6x layer has alpha 0;
-                //  - at 0.60x (toward == 0): wShift uses frozen lockedUwShift exclusively.
-                // Therefore NEITHER 0.6x NOR 1.0x can ever twitch, drift, or snap by itself!
-                if (!midZoomOrFade && (uwInvisible || toward <= 0.001f)) {
-                    val shiftTau = if (uwInvisible) 0.06f else 0.16f
-                    val shiftAlpha = 1f - exp(-dtMixSec / shiftTau)
-                    a.smoothShiftX += (a.shiftX - a.smoothShiftX) * shiftAlpha
-                    a.smoothShiftY += (a.shiftY - a.smoothShiftY) * shiftAlpha
+                if (!midZoomOrFade) {
                     if (uwInvisible) {
-                        a.lockedUwShiftX = a.smoothShiftX.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
-                        a.lockedUwShiftY = a.smoothShiftY.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                        val shiftAlpha = 1f - exp(-dtMixSec / 0.07f)
+                        a.smoothShiftX += (a.shiftX - a.smoothShiftX) * shiftAlpha
+                        a.smoothShiftY += (a.shiftY - a.smoothShiftY) * shiftAlpha
+                    } else if (toward <= 0.001f) {
+                        // Deadband ignores micro phaseCorrelate noise while holding still at 0.60x;
+                        // only genuine subject-distance changes glide smoothly (tau=650ms, invisible!).
+                        val err = hypot(a.shiftX - a.smoothShiftX, a.shiftY - a.smoothShiftY)
+                        if (err > UW_SHIFT_DEADBAND) {
+                            val shiftAlpha = 1f - exp(-dtMixSec / 0.65f)
+                            a.smoothShiftX += (a.shiftX - a.smoothShiftX) * shiftAlpha
+                            a.smoothShiftY += (a.shiftY - a.smoothShiftY) * shiftAlpha
+                        }
                     }
                 }
-                val liveX = a.smoothShiftX.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
-                val liveY = a.smoothShiftY.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT)
-                val effShiftX = a.lockedUwShiftX + (liveX - a.lockedUwShiftX) * toward
-                val effShiftY = a.lockedUwShiftY + (liveY - a.lockedUwShiftY) * toward
-                wShiftX = effShiftX * effRatio
-                wShiftY = effShiftY * effRatio
+                val anchorX = a.smoothShiftX.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                val anchorY = a.smoothShiftY.coerceIn(-FIXED_UW_SHIFT_BUDGET, FIXED_UW_SHIFT_BUDGET)
+                val remX = a.smoothShiftX.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT) - anchorX
+                val remY = a.smoothShiftY.coerceIn(-MAX_ANCHOR_SHIFT, MAX_ANCHOR_SHIFT) - anchorY
+                wShiftX = (anchorX + remX * toward) * effRatio
+                wShiftY = (anchorY + remY * toward) * effRatio
                 wK = (rWideStop * scaleFix) / zoom
 
                 // Fixed safeScale margin covers +/- FIXED_UW_SHIFT_BUDGET at 0.60x with ZERO
@@ -2146,7 +2148,7 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_HIDDEN = 18L
         const val ALIGN_EVERY_FRAMES_60 = 24L
         const val TELE_MIX_TAU_SEC = 0.068f
-        const val TELE_MIX_TAU_SEC_60 = 0.032f
+        const val TELE_MIX_TAU_SEC_60 = 0.068f
         const val LUMA_EVERY_FRAMES = 3L
         const val LUMA_EVERY_FRAMES_60 = 6L
         const val TONE_SMOOTH_ALPHA = 0.030f
@@ -2173,7 +2175,8 @@ class DualZoomPipeline(
         // Max shift applied directly to UW / Tele to lock their optical center onto 1x without drift.
         const val MAX_ANCHOR_SHIFT = 0.20f
         // Constant UW edge-safety shift budget so Pair 0 safeScale NEVER fluctuates or zooms 1x/0.6x.
-        const val FIXED_UW_SHIFT_BUDGET = 0.125f
+        const val FIXED_UW_SHIFT_BUDGET = 0.145f
+        const val UW_SHIFT_DEADBAND = 0.012f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
         // Smooth dual-stream crossfade windows:

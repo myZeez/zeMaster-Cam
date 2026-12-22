@@ -75,6 +75,27 @@ internal class OesCopyProgram {
     }
 }
 
+/** Ultra-fast 1-tap 2D texture blit with 3x3 UV orientation matrix (~0.12ms for encoder rotation). */
+internal class Passthrough2dProgram {
+    val program = glProgram(QUAD_VERTEX, PASSTHROUGH_2D_FRAGMENT)
+    val aPos = GLES30.glGetAttribLocation(program, "aPos")
+    val uTex = GLES30.glGetUniformLocation(program, "uTex")
+    val uOut = GLES30.glGetUniformLocation(program, "uOut")
+
+    fun draw(tex2d: Int, outMat3: FloatArray) {
+        GLES30.glUseProgram(program)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, tex2d)
+        GLES30.glUniform1i(uTex, 0)
+        GLES30.glUniformMatrix3fv(uOut, 1, false, outMat3, 0)
+        GlQuad.draw(aPos)
+    }
+
+    fun release() {
+        if (program != 0) GLES30.glDeleteProgram(program)
+    }
+}
+
 /**
  * One camera stream into the GPU: an external texture fed by the camera, copied upright into
  * [upright] on every frame ([update]).
@@ -95,6 +116,8 @@ internal class CameraInput(private val streamSize: Size, sensorOrientation: Int)
     var frameAdvanced = false
         private set
     var frames = 0L
+        private set
+    var uprightDirty = false
         private set
 
     fun setup(handler: Handler, allocateUpright: Boolean = true, onFrame: () -> Unit) {
@@ -118,13 +141,27 @@ internal class CameraInput(private val streamSize: Size, sensorOrientation: Int)
         val newTs = texture.timestamp
         frameAdvanced = (frames == 0L || newTs != prevTs)
         timestamp = newTs
-        if (frameAdvanced) frames++
+        if (frameAdvanced) {
+            frames++
+            uprightDirty = true
+        }
+    }
+
+    /** Materializes [upright] from the currently latched OES buffer if [latchOnly] deferred the copy. */
+    fun ensureUpright(copy: OesCopyProgram) {
+        if (!uprightDirty) return
+        uprightDirty = false
+        upright.bind()
+        GLES30.glViewport(0, 0, uprightSize.width, uprightSize.height)
+        copy.draw(oes, matrix)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
     /** Latches the newest frame and copies it upright when a new camera buffer arrived. */
     fun update(copy: OesCopyProgram) {
         latchOnly()
         if (!frameAdvanced) return
+        uprightDirty = false
         upright.bind()
         GLES30.glViewport(0, 0, uprightSize.width, uprightSize.height)
         copy.draw(oes, matrix)
@@ -227,4 +264,15 @@ uniform mat4 uTexMatrix;
 out vec4 color;
 void main() {
     color = texture(uTex, (uTexMatrix * vec4(vTc, 0.0, 1.0)).xy);
+}"""
+
+internal const val PASSTHROUGH_2D_FRAGMENT = """#version 300 es
+precision highp float;
+in vec2 vTc;
+uniform sampler2D uTex;
+uniform mat3 uOut;
+out vec4 color;
+void main() {
+    vec2 uv = (uOut * vec3(vTc, 1.0)).xy;
+    color = texture(uTex, clamp(uv, 0.0, 1.0));
 }"""

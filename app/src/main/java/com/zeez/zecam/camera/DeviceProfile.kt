@@ -84,9 +84,9 @@ data class DeviceProfile(
                     gpuVideoPipeline = true,
                     lightweightGpuOnly = true,
                     horizonLockSupported = true,
-                    extraBackCameraIds = emptyList(),
+                    extraBackCameraIds = listOf("2", "3", "4"),
                     noHwEisCameraIds = emptySet(),
-                    minAuxSensorWidth = 2000,
+                    minAuxSensorWidth = 1800,
                     defaultRawEnabled = false,
                 )
             }

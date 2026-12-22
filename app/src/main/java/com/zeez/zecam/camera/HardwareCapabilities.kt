@@ -2,13 +2,16 @@ package com.zeez.zecam.camera
 
 import android.app.ActivityManager
 import android.content.Context
+import android.graphics.ImageFormat
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.params.DynamicRangeProfiles
+import android.media.CamcorderProfile
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.media.MediaRecorder
 import android.os.Build
 import android.util.Log
 
@@ -109,29 +112,62 @@ object HardwareCapabilities {
             ?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
 
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-        val hasStd60 = fpsRanges.any { it.upper >= 60 && it.lower >= 60 }
-        // Probe standard Camera2 StreamConfigurationMap minFrameDuration (<= 17.5ms) so Snapdragon,
-        // Tensor, and Exynos devices advertise their real 720p/1080p/2K/4K 60fps width universally.
-        val stdMapMax60W = if (hasStd60) {
+        val hasFixed60 = fpsRanges.any { it.upper >= 60 && it.lower >= 60 }
+        val hasAny60Range = fpsRanges.any { it.upper >= 60 }
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        // Probe standard Camera2 StreamConfigurationMap minFrameDuration (<= 17.8ms) across
+        // SurfaceTexture, MediaRecorder, and YUV_420_888 so Snapdragon, Exynos, Tensor, and
+        // MediaTek devices advertise their true 720p/1080p/2K/4K 60fps width universally.
+        val stdMapMax60W = if (hasAny60Range && map != null) {
             runCatching {
-                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                map?.getOutputSizes(SurfaceTexture::class.java)
-                    ?.filter { sz ->
-                        sz.width >= 1280 &&
-                            sz.width * 9 <= sz.height * 17 &&
-                            map.getOutputMinFrameDuration(SurfaceTexture::class.java, sz) in 1L..17_500_000L
-                    }
-                    ?.maxOfOrNull { it.width } ?: 0
+                val texSizes = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+                val recSizes = map.getOutputSizes(MediaRecorder::class.java).orEmpty()
+                val yuvSizes = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+                val texMax = texSizes.filter { sz ->
+                    sz.width >= 1280 && sz.height >= 720 &&
+                        map.getOutputMinFrameDuration(SurfaceTexture::class.java, sz) in 1L..17_800_000L
+                }.maxOfOrNull { it.width } ?: 0
+                val recMax = recSizes.filter { sz ->
+                    sz.width >= 1280 && sz.height >= 720 &&
+                        map.getOutputMinFrameDuration(MediaRecorder::class.java, sz) in 1L..17_800_000L
+                }.maxOfOrNull { it.width } ?: 0
+                val yuvMax = yuvSizes.filter { sz ->
+                    sz.width >= 1280 && sz.height >= 720 &&
+                        map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, sz) in 1L..17_800_000L
+                }.maxOfOrNull { it.width } ?: 0
+                maxOf(texMax, recMax, yuvMax)
             }.getOrDefault(0)
+        } else {
+            0
+        }
+        val highSpeedMax60W = if (map != null) {
+            runCatching {
+                map.highSpeedVideoSizes.orEmpty().filter { sz ->
+                    sz.width >= 1280 && sz.height >= 720 &&
+                        map.getHighSpeedVideoFpsRangesFor(sz).any { it.upper >= 60 }
+                }.maxOfOrNull { it.width } ?: 0
+            }.getOrDefault(0)
+        } else {
+            0
+        }
+        val camcorderMax60W = if (hasAny60Range) {
+            probeCamcorder60Width(cameraId)
         } else {
             0
         }
         val hfpsMaxW = parseMax60Width(chars, VENDOR_AVAILABLE_HFPS_MAX_RES)
         val hfpsEisMaxW = parseMax60Width(chars, VENDOR_AVAILABLE_HFPS_EIS_MAX_RES)
-        val max60W = maxOf(hfpsMaxW, stdMapMax60W, if (hasStd60) 1280 else 0)
+        val max60W = maxOf(
+            hfpsMaxW,
+            stdMapMax60W,
+            highSpeedMax60W,
+            camcorderMax60W,
+            if (hasFixed60) 1920 else 0,
+        )
         val max60EisW = when {
             hfpsEisMaxW > 0 -> hfpsEisMaxW
-            hasStd60 && previewStab -> maxOf(stdMapMax60W, 1920)
+            max60W > 0 && (previewStab || eisModes.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)) ->
+                maxOf(stdMapMax60W, minOf(max60W, 1920))
             else -> 0
         }
 
@@ -191,6 +227,30 @@ object HardwareCapabilities {
             }
         }
     }.getOrDefault(false)
+
+    @Suppress("DEPRECATION")
+    private fun probeCamcorder60Width(cameraId: String): Int {
+        val idInt = cameraId.toIntOrNull() ?: return 0
+        val candidates = listOf(
+            CamcorderProfile.QUALITY_2160P,
+            CamcorderProfile.QUALITY_QHD,
+            CamcorderProfile.QUALITY_1080P,
+            CamcorderProfile.QUALITY_720P,
+        )
+        var bestW = 0
+        for (q in candidates) {
+            val w = runCatching {
+                if (CamcorderProfile.hasProfile(idInt, q)) {
+                    val p = CamcorderProfile.get(idInt, q)
+                    if (p != null && p.videoFrameRate >= 58) maxOf(p.videoFrameWidth, p.videoFrameHeight) else 0
+                } else {
+                    0
+                }
+            }.getOrDefault(0)
+            if (w > bestW) bestW = w
+        }
+        return bestW
+    }
 
     @Suppress("UNCHECKED_CAST")
     private fun parseMax60Width(chars: CameraCharacteristics, keyName: String): Int {

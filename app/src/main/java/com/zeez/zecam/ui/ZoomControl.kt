@@ -37,7 +37,7 @@ class ZoomControl(
     private val row: ZoomDialRow,
     private val indicator: TextView,
     viewfinder: View,
-    private val lenses: List<Lens>,
+    lenses: List<Lens>,
     private val onZoom: (Float) -> Unit,
     private val onZoomSettled: (Float) -> Unit,
     private val onLensTap: (Lens) -> Unit,
@@ -64,6 +64,7 @@ class ZoomControl(
 
     private val context = row.context
     private val density = context.resources.displayMetrics.density
+    private var lenses: List<Lens> = lenses
     private var range: Range<Float>? = null
     private var presets: List<Pair<Lens, Float>> = emptyList()
     private var stops: List<FocalStop> = emptyList()
@@ -135,6 +136,17 @@ class ZoomControl(
 
             override fun onDragEnd() = onZoomSettled(zoom)
         }
+    }
+
+    /** Refreshes discovered hardware lenses after runtime camera permission is granted on first install. */
+    fun updateLenses(newLenses: List<Lens>) {
+        if (newLenses.isEmpty()) return
+        lenses = newLenses
+        mainFocalMm = newLenses.firstOrNull { it.key == "main" }?.equivalentFocalMm
+            ?.takeIf { it > 0 } ?: DEFAULT_MAIN_FOCAL_MM
+        currentLens = newLenses.firstOrNull { it.key == currentLens.key }
+            ?: newLenses.firstOrNull { it.key == "main" }
+            ?: newLenses.first()
     }
 
     /**
@@ -306,7 +318,7 @@ class ZoomControl(
         lockedSingleZoom: Boolean,
     ): List<FocalStop> {
         val presetMap = presets.toMap()
-        return backLenses.mapNotNull { lens ->
+        val result = backLenses.mapNotNull { lens ->
             val separateCamera = !lockedSingleZoom && lens.cameraId != currentLens.cameraId
             val inRange = presets.isEmpty() || separateCamera || lens in presetMap
             if (!inRange) return@mapNotNull null
@@ -316,7 +328,27 @@ class ZoomControl(
                 zoomRatio = presetMap[lens],
                 lens = lens,
             )
+        }.toMutableList()
+
+        // Always offer a crisp 2x video zoom preset when continuous zoom on the main/logical camera
+        // reaches >= 2.0x and no dedicated ~2x optical lens stop is already present.
+        val isStandaloneUw = currentLens.physicalId == null && currentLens.zoomFactor < 0.95f &&
+            (zoomRange?.lower ?: 1f) >= 0.99f
+        if (zoomRange != null && !lockedSingleZoom && !isStandaloneUw && zoomRange.upper >= 2.0f) {
+            val has2x = result.any { stop ->
+                val z = stop.zoomRatio ?: stop.lens?.zoomFactor ?: 0f
+                z in 1.75f..2.35f
+            }
+            if (!has2x) {
+                result += FocalStop(
+                    label = "2×",
+                    focalMm = (mainFocalMm * 2f).roundToInt(),
+                    zoomRatio = 2f,
+                    lens = null,
+                )
+            }
         }
+        return result.sortedBy { it.zoomRatio ?: it.lens?.zoomFactor ?: 1f }
     }
 
     private fun onStopTapped(stop: FocalStop) {
@@ -342,10 +374,22 @@ class ZoomControl(
 
     private fun startAnimation(from: Float, to: Float, minDurationMs: Long) {
         val stopsDiff = abs(to - from) / LN2
+        val photoFast = focalDisplayMode
+        val rawMs = if (photoFast) {
+            (PHOTO_ANIMATION_BASE_MS + PHOTO_ANIMATION_MS_PER_STOP * stopsDiff).toLong()
+                .coerceAtMost(PHOTO_ANIMATION_MAX_MS)
+        } else {
+            (ANIMATION_BASE_MS + ANIMATION_MS_PER_STOP * stopsDiff).toLong()
+                .coerceAtMost(ANIMATION_MAX_MS)
+        }
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = maxOf((ANIMATION_BASE_MS + ANIMATION_MS_PER_STOP * stopsDiff).toLong().coerceAtMost(ANIMATION_MAX_MS), minDurationMs)
-            // Cinematic S-curve (pelan -> cepat -> pelan lagi): gentle acceleration, fast glide, soft landing.
-            interpolator = PathInterpolator(0.65f, 0f, 0.35f, 1f)
+            duration = maxOf(rawMs, minDurationMs)
+            // Photo mode uses a crisp, fast ease-out; Video mode keeps its cinematic S-curve glide.
+            interpolator = if (photoFast) {
+                PathInterpolator(0.22f, 1f, 0.36f, 1f)
+            } else {
+                PathInterpolator(0.65f, 0f, 0.35f, 1f)
+            }
             addUpdateListener { setZoom(exp(from + (to - from) * it.animatedFraction), fromUser = false) }
             doOnEnd {
                 onZoomSettled(zoom)
@@ -440,6 +484,10 @@ class ZoomControl(
             return zoomable.minByOrNull { abs(ln(zoom / it.zoomRatio!!)) }
                 ?: stops.firstOrNull { it.lens == currentLens }
         }
+        val zoomable = stops.filter { it.zoomRatio != null }.sortedBy { it.zoomRatio }
+        if (zoomable.isNotEmpty()) {
+            return zoomable.lastOrNull { zoom >= it.zoomRatio!! * PRESET_TOLERANCE } ?: zoomable.first()
+        }
         val activeLens = lensFor(zoom)
         return stops.firstOrNull { it.lens == activeLens } ?: stops.firstOrNull()
     }
@@ -468,6 +516,9 @@ class ZoomControl(
         const val ANIMATION_BASE_MS = 480f
         const val ANIMATION_MS_PER_STOP = 280f
         const val ANIMATION_MAX_MS = 1150L
+        const val PHOTO_ANIMATION_BASE_MS = 165f
+        const val PHOTO_ANIMATION_MS_PER_STOP = 70f
+        const val PHOTO_ANIMATION_MAX_MS = 300L
         const val INDICATOR_HOLD_MS = 900L
         const val INDICATOR_FADE_MS = 250L
         const val DIAL_DP_PER_DOUBLING = 110f

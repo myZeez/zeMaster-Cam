@@ -98,59 +98,135 @@ class CameraController(context: Context) {
 
     private val cameraManager = context.getSystemService(CameraManager::class.java)
     val hardwareSystem: HardwareCapabilities.SystemInfo = HardwareCapabilities.system(context)
+    private val runtimeNoHwEisCameraIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    @Volatile
+    var lenses: List<Lens> = Lens.discover(cameraManager)
+        private set
 
     /** Live-probed max 60fps video width for the main back camera (0 if 60fps unsupported). */
-    val mainBack60FpsMaxWidth: Int by lazy {
-        val mainId = lenses.firstOrNull { !it.front }?.cameraId ?: "0"
-        runCatching {
-            val c = cameraManager.getCameraCharacteristics(mainId)
-            HardwareCapabilities.probeCamera(mainId, c).max60FpsWidth
-        }.getOrDefault(0)
-    }
+    @Volatile
+    var mainBack60FpsMaxWidth: Int = 0
+        private set
 
-    /** Hardware-adaptive 60fps cap for UNIVERSAL devices (2K on flagship, 1080p on midrange, 720p fallback). */
-    val universalHighFpsMaxWidth: Int by lazy {
-        val sensorMax = mainBack60FpsMaxWidth
-        when {
-            sensorMax < 1280 -> 0
-            hardwareSystem.tier == HardwareCapabilities.SocTier.FLAGSHIP && sensorMax >= 2560 -> 2560
-            hardwareSystem.tier != HardwareCapabilities.SocTier.ENTRY && sensorMax >= 1920 -> 1920
-            else -> 1280
-        }
-    }
-
-    fun effectiveHighFpsMaxWidth(): Int =
-        if (DeviceProfile.current.id == DeviceProfile.Id.UNIVERSAL) {
-            universalHighFpsMaxWidth.coerceAtLeast(1280)
-        } else {
-            DeviceProfile.current.highFpsVideoMaxWidth
-        }
+    /** Hardware-adaptive 60fps cap (2K on flagship, 1080p on midrange, 720p fallback). */
+    @Volatile
+    var universalHighFpsMaxWidth: Int = 0
+        private set
 
     /** Physical ID of the Ultra-Wide child behind the primary logical back camera, if any. */
-    val ultraWidePhysicalId: String? by lazy {
-        val backId = lenses.firstOrNull { !it.front && it.key == "main" }?.cameraId ?: return@lazy null
-        lenses.firstOrNull { !it.front && it.cameraId == backId && it.zoomFactor < 0.95f && it.physicalId != null }?.physicalId
-    }
+    @Volatile
+    var ultraWidePhysicalId: String? = null
+        private set
 
     /**
      * True when the primary logical back camera can zoom into its optical Ultra-Wide (<1x) sensor
-     * at 60fps (verified 60.0 fps seamless 0.6x <-> 1x on Xiaomi 15T Pro Android 17 / HyperOS 4).
+     * at 60fps (via logical multi-camera physical UW child OR HAL zoom-ratio UW < 0.92x).
      */
-    val ultraWide60FpsSupported: Boolean by lazy {
-        val backId = lenses.firstOrNull { !it.front && it.key == "main" }?.cameraId ?: return@lazy false
-        val uwPhysId = ultraWidePhysicalId ?: return@lazy false
-        runCatching {
-            val backChars = cameraManager.getCameraCharacteristics(backId)
+    @Volatile
+    var ultraWide60FpsSupported: Boolean = false
+        private set
+
+    /** True when a standalone auxiliary Ultra-Wide camera ID (separate from main) supports 60fps. */
+    @Volatile
+    var standaloneUw60FpsSupported: Boolean = false
+        private set
+
+    /** The main back lens's physical camera (the logical camera's member that is no other lens). */
+    @Volatile
+    var mainPhysicalId: String? = null
+        private set
+
+    init {
+        refreshHardwareCapabilities()
+    }
+
+    /**
+     * Re-probes all Camera2 lenses, physical multi-camera children, zoom-ratio ranges, and 60fps
+     * capabilities. Must be called again right after runtime CAMERA permission is granted on a
+     * fresh install (Android hides physicalCameraIds & vendor tags prior to CAMERA permission).
+     */
+    fun refreshHardwareCapabilities(): List<Lens> {
+        val discovered = Lens.discover(cameraManager)
+        lenses = discovered
+        val mainLens = discovered.firstOrNull { !it.front && it.key == "main" }
+            ?: discovered.firstOrNull { !it.front }
+        val mainId = mainLens?.cameraId ?: "0"
+        val sensorMax60 = runCatching {
+            val c = cameraManager.getCameraCharacteristics(mainId)
+            HardwareCapabilities.probeCamera(mainId, c).max60FpsWidth
+        }.getOrDefault(0)
+        mainBack60FpsMaxWidth = sensorMax60
+        universalHighFpsMaxWidth = when {
+            sensorMax60 < 1280 -> 0
+            hardwareSystem.tier == HardwareCapabilities.SocTier.FLAGSHIP && sensorMax60 >= 2560 -> 2560
+            hardwareSystem.tier != HardwareCapabilities.SocTier.ENTRY && sensorMax60 >= 1920 -> 1920
+            else -> 1280
+        }
+        val uwLogicalChild = discovered.firstOrNull {
+            !it.front && it.cameraId == mainId && it.zoomFactor < 0.95f && it.physicalId != null
+        }?.physicalId
+        ultraWidePhysicalId = uwLogicalChild
+
+        mainPhysicalId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mainLens != null) {
+            val others = discovered.mapNotNull { it.physicalId }.toSet()
+            runCatching {
+                cameraManager.getCameraCharacteristics(mainLens.cameraId)
+                    .physicalCameraIds.firstOrNull { it !in others }
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        ultraWide60FpsSupported = runCatching {
+            val backChars = cameraManager.getCameraCharacteristics(mainId)
             val range = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 backChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             } else {
                 null
             }
-            if (range == null || range.lower >= 0.95f) return@lazy false
-            val uwChars = cameraManager.getCameraCharacteristics(uwPhysId)
-            HardwareCapabilities.probeCamera(uwPhysId, uwChars).max60FpsWidth >= 1280
+            if (range == null || range.lower >= 0.95f) {
+                false
+            } else if (uwLogicalChild != null) {
+                val uwChars = cameraManager.getCameraCharacteristics(uwLogicalChild)
+                val uwMax60 = HardwareCapabilities.probeCamera(uwLogicalChild, uwChars).max60FpsWidth
+                // Accept either explicit physical-child 60fps OR parent logical 60fps on non-MTK
+                // HALs (Snapdragon/Exynos/Tensor often advertise 60fps on the logical parent only).
+                uwMax60 >= 1280 || (sensorMax60 >= 1280 && uwChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty().any { it.upper >= 60 })
+            } else {
+                // Zoom-ratio-driven logical UW (hidden physicalCameraIds): supported when logical main does 60fps.
+                sensorMax60 >= 1280
+            }
         }.getOrDefault(false)
+
+        val separateUw = discovered.firstOrNull { !it.front && it.cameraId != mainId && it.zoomFactor < 0.95f }
+        standaloneUw60FpsSupported = if (separateUw != null) {
+            runCatching {
+                val c = cameraManager.getCameraCharacteristics(separateUw.cameraId)
+                HardwareCapabilities.probeCamera(separateUw.cameraId, c).max60FpsWidth >= 1280
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        return discovered
     }
+
+    fun markNoHwEisCamera(cameraId: String) {
+        runtimeNoHwEisCameraIds.add(cameraId)
+    }
+
+    fun isNoHwEisCamera(cameraId: String): Boolean =
+        cameraId in DeviceProfile.current.noHwEisCameraIds || cameraId in runtimeNoHwEisCameraIds
+
+    fun supports60FpsVideo(): Boolean =
+        mainBack60FpsMaxWidth >= 1280
+
+    fun effectiveHighFpsMaxWidth(): Int =
+        if (DeviceProfile.current.id == DeviceProfile.Id.UNIVERSAL) {
+            universalHighFpsMaxWidth.coerceAtLeast(1280)
+        } else {
+            maxOf(DeviceProfile.current.highFpsVideoMaxWidth, minOf(mainBack60FpsMaxWidth, 1920)).coerceAtLeast(1280)
+        }
 
     private val cameraThread = HandlerThread("CameraBackground", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     val cameraThreadTid: Int
@@ -158,9 +234,9 @@ class CameraController(context: Context) {
     private val cameraHandler = Handler(cameraThread.looper)
     private val cameraExecutor = Executor { cameraHandler.post(it) }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val zoomSubmitPending = AtomicBoolean(false)
-    private val coalescedZoomSubmit = Runnable {
-        zoomSubmitPending.set(false)
+    private val previewSubmitPending = AtomicBoolean(false)
+    private val coalescedPreviewSubmit = Runnable {
+        previewSubmitPending.set(false)
         submitPreviewRequest()
     }
 
@@ -331,8 +407,6 @@ class CameraController(context: Context) {
     /** Per preview frame, on the camera thread: sensor timestamp, active physical lens, zoom. */
     var frameInfoListener: ((timestampNs: Long, physicalId: String?, zoom: Float?) -> Unit)? = null
 
-    val lenses: List<Lens> by lazy { Lens.discover(cameraManager) }
-
     lateinit var lens: Lens
         private set
     /** Characteristics of the lens actually in use (the physical camera's, for UW/tele). */
@@ -454,8 +528,11 @@ class CameraController(context: Context) {
             opticalFocalV1x = (focalMm / physSize.width).coerceIn(0.30f, 2.5f)
         }
 
+        val sensorCaps = HardwareCapabilities.probeCamera(openCameraId, chars)
         val fpsRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty()
-        val stdFpsSupported = fpsRanges.any { it.upper == videoFps && it.lower == videoFps }
+        val fixedFpsSupported = fpsRanges.any { it.upper == videoFps && it.lower == videoFps }
+        val stdFpsSupported = fixedFpsSupported ||
+            (videoFps >= HIGH_VIDEO_FPS && sensorCaps.max60FpsWidth >= 1280 && fpsRanges.any { it.upper >= videoFps })
         val rawProfileMaxW = if (videoFps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
         val profileMaxW = maxVideoWidthOverride?.let { minOf(it, rawProfileMaxW) } ?: rawProfileMaxW
         // MediaTek Camera2 only lists 1080p at 16.67ms in StreamConfigurationMap; 2K (2560x1440)
@@ -463,7 +540,7 @@ class CameraController(context: Context) {
         val needHfpsForHighRes = video && !vendorSession && videoFps >= HIGH_VIDEO_FPS &&
             (profileMaxW > VIDEO_MAX_WIDTH || maxVideoWidthOverride != null) &&
             hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled) >= profileMaxW
-        val hfpsKey = if (video && !vendorSession && videoFps >= HIGH_VIDEO_FPS && (!stdFpsSupported || needHfpsForHighRes) && !hfpsRefused) {
+        val hfpsKey = if (video && !vendorSession && videoFps >= HIGH_VIDEO_FPS && (!fixedFpsSupported || needHfpsForHighRes) && !hfpsRefused) {
             hfps60Key(chars)
         } else {
             null
@@ -477,7 +554,8 @@ class CameraController(context: Context) {
         videoFpsRange = if (hfps60Requested) {
             Range(HIGH_VIDEO_FPS, HIGH_VIDEO_FPS)
         } else {
-            fpsRanges.filter { it.upper == fps }.maxByOrNull { it.lower }
+            fpsRanges.filter { it.upper >= fps }
+                .minWithOrNull(compareBy<Range<Int>> { it.upper }.thenByDescending { it.lower })
         }
         videoFrameNs = 1_000_000_000L / fps
         if (hfpsKey != null) {
@@ -485,17 +563,18 @@ class CameraController(context: Context) {
         }
         // Optimal 1080p for 30p dual-lens, and up to 2K QHD (2560x1440) @ 60fps HDR on flagship;
         // photos continue using full sensor resolution (jpegSize / rawSize untouched).
-        // MediaTek HFPS 60fps unlocks 1080p60/2K60/4K60 via hfpsMode=1 while StreamConfigurationMap
-        // still lists 33.3ms minFrameDuration for >1080p, so query sizes at 30fps duration for HFPS.
+        // MediaTek HFPS 60fps (or HALs reporting 60fps via CamcorderProfile/YUV only) query sizes
+        // cleanly up to maxW without rejecting 1080p60 when MediaRecorder minDuration is 33.3ms.
         val videoSize = if (vendorSession) VENDOR_VIDEO_SIZE else {
-            val sizeQueryNs = if (hfps60Requested) 1_000_000_000L / DEFAULT_VIDEO_FPS else videoFrameNs
+            val relaxDurationQuery = hfps60Requested || (!fixedFpsSupported && fps >= HIGH_VIDEO_FPS)
+            val sizeQueryNs = if (relaxDurationQuery) 1_000_000_000L / DEFAULT_VIDEO_FPS else videoFrameNs
             val effectiveProfileMaxW = maxVideoWidthOverride?.let {
                 minOf(it, if (fps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH)
             } ?: if (fps >= HIGH_VIDEO_FPS) effectiveHighFpsMaxWidth() else VIDEO_MAX_WIDTH
             val maxW = if (hfps60Requested) {
                 minOf(hfpsMaxWidth(chars, requireEis = videoStabilizationEnabled), effectiveProfileMaxW)
             } else {
-                effectiveProfileMaxW
+                minOf(if (fps >= HIGH_VIDEO_FPS && sensorCaps.max60FpsWidth >= 1280) sensorCaps.max60FpsWidth else effectiveProfileMaxW, effectiveProfileMaxW)
             }
             CameraSizeUtils.chooseVideoSize(map, sizeQueryNs, maxW)
         }
@@ -523,7 +602,7 @@ class CameraController(context: Context) {
             else -> null
         }
         val eisModes = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
-        val hwEisBlocked = disableHwEis || openCameraId in DeviceProfile.current.noHwEisCameraIds
+        val hwEisBlocked = disableHwEis || isNoHwEisCamera(openCameraId)
         // Single-lens 1x Horizon Lock uses PREVIEW_STABILIZATION; HDR 60p uses disableHwEis=true
         // to bypass MediaTek's ~300 ms lookahead EIS buffer and run real-time OIS + 60fps Gyro EIS.
         val usePreviewEis = video && !vendorSession && (fps == HIGH_VIDEO_FPS || preferPreviewEis)
@@ -539,7 +618,6 @@ class CameraController(context: Context) {
             else -> null
         }
 
-        val sensorCaps = HardwareCapabilities.probeCamera(openCameraId, chars)
         val hlg10Ready = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             hardwareSystem.hevcMain10Supported &&
             sensorCaps.supportsTenBitHlg &&
@@ -666,7 +744,7 @@ class CameraController(context: Context) {
     fun updateSoftwareGyroEis(active: Boolean, resubmit: Boolean = true) {
         if (softwareGyroEisActive == active) return
         softwareGyroEisActive = active
-        if (resubmit && mode == Mode.VIDEO) submitPreviewRequest()
+        if (resubmit && mode == Mode.VIDEO) schedulePreviewRequest()
     }
 
     /** Zoom ratio that frames like [lens]: UW = the widest ratio, front/main = 1x, tele = its factor. */
@@ -688,22 +766,13 @@ class CameraController(context: Context) {
         val range = info.zoomRange ?: return
         zoomRatio = ratio.coerceIn(range.lower, range.upper)
         // A dual session's zoom is drawn by the GPU; the camera stays at 1x.
-        if (!dualSession && zoomSubmitPending.compareAndSet(false, true)) {
-            cameraHandler.post(coalescedZoomSubmit)
+        if (!dualSession) {
+            schedulePreviewRequest()
         }
     }
 
     // (physical id, callback) waiting for the HAL to report that camera as active.
     private val activeWaiter = AtomicReference<Pair<String, Runnable>?>(null)
-
-    /** The main back lens's physical camera (the logical camera's member that is no other lens). */
-    val mainPhysicalId: String? by lazy {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return@lazy null
-        val others = lenses.mapNotNull { it.physicalId }.toSet()
-        lenses.firstOrNull { !it.front }?.let { back ->
-            cameraManager.getCameraCharacteristics(back.cameraId).physicalCameraIds.firstOrNull { it !in others }
-        }
-    }
 
     /**
      * Factory-calibrated dimensionless horizontal pinhole focal ratio `f_x / sensorWidth` for a
@@ -1002,12 +1071,12 @@ class CameraController(context: Context) {
     /** Applies new manual settings to the live preview without rebuilding the session. */
     fun applySettings(newSettings: ManualSettings) {
         settings = newSettings
-        submitPreviewRequest()
+        schedulePreviewRequest()
     }
 
     /**
      * Dynamically adjusts highlight-protection AE offset (in EV stops, <= 0) during video HDR.
-     * No-op if manual exposure is active or the integer EV step count hasn't changed.
+     * Coalesced onto [cameraHandler] so background GL/metering threads NEVER block or race on Binder IPC.
      */
     fun setHdrAutoEvStops(evStops: Float) {
         val evRange = capabilities.evRange ?: return
@@ -1020,7 +1089,16 @@ class CameraController(context: Context) {
         }
         if (wantedSteps == hdrAutoEvSteps) return
         hdrAutoEvSteps = wantedSteps
-        submitPreviewRequest()
+        schedulePreviewRequest()
+    }
+
+    private fun schedulePreviewRequest() {
+        if (Thread.currentThread() === cameraThread) {
+            previewSubmitPending.set(false)
+            submitPreviewRequest()
+        } else if (previewSubmitPending.compareAndSet(false, true)) {
+            cameraHandler.post(coalescedPreviewSubmit)
+        }
     }
 
     private fun submitPreviewRequest() {

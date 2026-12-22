@@ -17,12 +17,15 @@ object CameraSizeUtils {
 
     /** Largest 16:9 encoder size up to [maxWidth] that the sensor can deliver at the target frame rate. */
     fun chooseVideoSize(map: StreamConfigurationMap, frameDurationNs: Long, maxWidth: Int): Size {
-        val all = map.getOutputSizes(MediaRecorder::class.java)
-        val fast = all.filter { map.getOutputMinFrameDuration(MediaRecorder::class.java, it) <= frameDurationNs }
-        val wide = fast.filter {
-            abs(it.width.toFloat() / it.height - 16f / 9f) < 0.01f && it.width <= maxWidth
-        }
-        return wide.ifEmpty { fast }.ifEmpty { all.toList() }.maxBy { it.width.toLong() * it.height }
+        val all = map.getOutputSizes(MediaRecorder::class.java).orEmpty()
+        val maxDurNs = (frameDurationNs * 106L) / 100L // allow 16.67ms..17.6ms rounding for 60fps
+        val withinCap = all.filter { it.width <= maxWidth }.ifEmpty { all.toList() }
+        val fast = withinCap.filter { map.getOutputMinFrameDuration(MediaRecorder::class.java, it) <= maxDurNs }
+        val wideFast = fast.filter { abs(it.width.toFloat() / it.height - 16f / 9f) < 0.02f }
+        if (wideFast.isNotEmpty()) return wideFast.maxBy { it.width.toLong() * it.height }
+        if (fast.isNotEmpty()) return fast.maxBy { it.width.toLong() * it.height }
+        val wideCap = withinCap.filter { abs(it.width.toFloat() / it.height - 16f / 9f) < 0.02f }
+        return wideCap.ifEmpty { withinCap }.maxBy { it.width.toLong() * it.height }
     }
 
     fun choosePreviewSize(map: StreamConfigurationMap, captureSize: Size): Size {

@@ -46,40 +46,50 @@ data class Lens(
                 val mainFocal = equivalentFocal(back)
                 lenses += Lens("main", backId, null, false, 1f, mainFocal.roundToInt())
 
-                // Streaming from a specific physical camera needs API 28.
+                // 1) Physical cameras behind a logical multi-camera (API 28+). Probe even if the
+                //    vendor HAL omitted the LOGICAL_MULTI_CAMERA bit while still exposing physicalCameraIds.
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val logical = CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in
-                        (back.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0))
-                    if (logical) {
-                        back.physicalCameraIds.forEach { physicalId ->
-                            val chars = manager.getCameraCharacteristics(physicalId)
-                            val activeW = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width() ?: 0
-                            if (profile.minAuxSensorWidth > 0 && activeW < profile.minAuxSensorWidth) return@forEach
-                            val focal = equivalentFocal(chars)
-                            val factor = focal / mainFocal
-                            if (abs(factor - 1) > SAME_LENS_TOLERANCE) {
-                                lenses += Lens("back_$physicalId", backId, physicalId, false, factor.toFloat(), focal.roundToInt())
-                            }
-                        }
-                    }
-                }
-                // On phones where Ultra-Wide / Tele are separate camera IDs (not logical children),
-                // probe both remaining public back IDs and profile-configured hidden IDs (e.g. UW "2").
-                if (lenses.count { !it.front } == 1) {
-                    val candidates = (ids.filter { it != backId && it != frontId } + profile.extraBackCameraIds).distinct()
-                    for (candId in candidates) {
-                        val chars = runCatching { manager.getCameraCharacteristics(candId) }.getOrNull() ?: continue
-                        if (chars.get(CameraCharacteristics.LENS_FACING) != CameraMetadata.LENS_FACING_BACK) continue
+                    val physIds = runCatching { back.physicalCameraIds }.getOrDefault(emptySet())
+                    physIds.forEach { physicalId ->
+                        val chars = runCatching { manager.getCameraCharacteristics(physicalId) }.getOrNull() ?: return@forEach
                         val activeW = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width() ?: 0
-                        if (profile.minAuxSensorWidth > 0 && activeW < profile.minAuxSensorWidth) continue
+                        if (profile.minAuxSensorWidth > 0 && activeW in 1 until profile.minAuxSensorWidth) return@forEach
                         val focal = equivalentFocal(chars)
-                        if (focal <= 0.0 || mainFocal <= 0.0) continue
+                        if (focal <= 0.0 || mainFocal <= 0.0) return@forEach
                         val factor = focal / mainFocal
                         if (abs(factor - 1) > SAME_LENS_TOLERANCE &&
                             lenses.none { !it.front && abs(it.zoomFactor - factor) < SAME_LENS_TOLERANCE }
                         ) {
-                            lenses += Lens("cam_$candId", candId, null, false, factor.toFloat(), focal.roundToInt())
+                            lenses += Lens("back_$physicalId", backId, physicalId, false, factor.toFloat(), focal.roundToInt())
                         }
+                    }
+                }
+                // 2) Separate public or profile-probed auxiliary back camera IDs (e.g. Samsung,
+                //    Redmi, Poco, Realme, Vivo where UW or Tele is camera "2"/"3"/"4").
+                val candidates = (ids.filter { it != backId && it != frontId } + profile.extraBackCameraIds).distinct()
+                for (candId in candidates) {
+                    val chars = runCatching { manager.getCameraCharacteristics(candId) }.getOrNull() ?: continue
+                    if (chars.get(CameraCharacteristics.LENS_FACING) != CameraMetadata.LENS_FACING_BACK) continue
+                    val activeW = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.width() ?: 0
+                    if (profile.minAuxSensorWidth > 0 && activeW in 1 until profile.minAuxSensorWidth) continue
+                    val focal = equivalentFocal(chars)
+                    if (focal <= 0.0 || mainFocal <= 0.0) continue
+                    val factor = focal / mainFocal
+                    if (abs(factor - 1) > SAME_LENS_TOLERANCE &&
+                        lenses.none { !it.front && abs(it.zoomFactor - factor) < SAME_LENS_TOLERANCE }
+                    ) {
+                        lenses += Lens("cam_$candId", candId, null, false, factor.toFloat(), focal.roundToInt())
+                    }
+                }
+                // 3) Zoom-ratio-driven logical Ultra-Wide (API 30+): many OEM HALs hide physicalCameraIds
+                //    from third-party apps while switching internally to the optical 0.5x/0.6x UW sensor
+                //    whenever CONTROL_ZOOM_RATIO < 1.0f is requested on the primary back camera.
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && lenses.none { !it.front && it.zoomFactor < 0.90f }) {
+                    val zoomRange = back.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                    if (zoomRange != null && zoomRange.lower in 0.45f..0.88f) {
+                        val uwFactor = snapWideFactor(zoomRange.lower)
+                        val uwFocal = (mainFocal * uwFactor).roundToInt().coerceAtLeast(12)
+                        lenses += Lens("back_uw_zoom", backId, null, false, uwFactor, uwFocal)
                     }
                 }
                 frontId?.let {
@@ -92,8 +102,15 @@ data class Lens(
             return lenses.sortedWith(compareBy<Lens> { it.front }.thenBy { it.zoomFactor })
         }
 
+        private fun snapWideFactor(raw: Float): Float = when {
+            abs(raw - 0.5f) < 0.045f -> 0.5f
+            abs(raw - 0.6f) < 0.045f -> 0.6f
+            abs(raw - 0.7f) < 0.045f -> 0.7f
+            else -> (raw * 10f).roundToInt() / 10f
+        }
+
         private fun facing(manager: CameraManager, id: String) =
-            manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING)
+            runCatching { manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) }.getOrNull()
 
         /** 35 mm-equivalent focal length: focal length scaled by the sensor's crop factor. */
         private fun equivalentFocal(chars: CameraCharacteristics): Double {

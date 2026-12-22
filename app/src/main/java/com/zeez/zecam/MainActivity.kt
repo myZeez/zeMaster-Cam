@@ -137,6 +137,7 @@ class MainActivity : AppCompatActivity() {
     private var zoomCeiling: Float? = null
     private var lastRecoveryMs = 0L
     private var pendingHdrMerges = 0
+    private var hwCapsProbedWithPermission = false
 
     /** Multi-frame processing for photo mode; the toggle cycles through these in order. */
     private enum class Processing(val label: Int) {
@@ -165,6 +166,8 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             if (hasPermissions()) {
+                ensureHardwareCapabilitiesProbed()
+                updateModeUi()
                 startCameraIfReady()
             } else {
                 Toast.makeText(this, R.string.permission_denied, Toast.LENGTH_LONG).show()
@@ -548,6 +551,9 @@ class MainActivity : AppCompatActivity() {
         )
 
         handleLaunchIntent(intent, fromCreate = true)
+        if (hasPermissions()) {
+            ensureHardwareCapabilitiesProbed()
+        }
         if (mode == Mode.PHOTO) {
             lifecycleScope.launch(Dispatchers.Default) {
                 PhotoFilterLut.warmPack(photoFilter.pack ?: PhotoFilter.Pack.CUSTOM)
@@ -556,6 +562,81 @@ class MainActivity : AppCompatActivity() {
         }
         updateModeUi()
         if (!hasPermissions()) permissionLauncher.launch(requiredPermissions)
+    }
+
+    /**
+     * Runs as soon as runtime CAMERA permission is active (critical on fresh installs, because
+     * Android hides physicalCameraIds & vendor 60fps tags prior to permission grant). Probes real
+     * silicon/sensor capabilities, updates discovered lenses immediately, and activates optimal
+     * default features on first install.
+     */
+    private fun ensureHardwareCapabilitiesProbed() {
+        if (hwCapsProbedWithPermission) return
+        hwCapsProbedWithPermission = true
+
+        val discovered = camera.refreshHardwareCapabilities()
+        val hasFrontAndBack = discovered.any { it.front } && discovered.any { !it.front }
+        binding.cameraSwitchButton.visibility = if (hasFrontAndBack) View.VISIBLE else View.INVISIBLE
+
+        val prefs = getPreferences(MODE_PRIVATE)
+        val savedLens = prefs.getString(PREF_LENS, null)
+        currentLens = discovered.firstOrNull { it.key == savedLens }
+            ?: discovered.firstOrNull { it.key == "main" }
+            ?: discovered.first()
+        if (!currentLens.front) lastBackLens = currentLens
+        if (::zoomControl.isInitialized) {
+            zoomControl.updateLenses(discovered)
+        }
+
+        val probedVersion = prefs.getInt(PREF_HW_CAP_VERSION, 0)
+        if (probedVersion < CURRENT_HW_CAP_VERSION) {
+            val isFirstInstall = probedVersion == 0 && !prefs.contains(PREF_VIDEO_HDR) && !prefs.contains(PREF_DUAL_PAIR)
+            val can60 = supportsVideo60Hdr()
+            val tier = camera.hardwareSystem.tier
+            if (isFirstInstall) {
+                // Activate optimal features automatically on first install based on real hardware:
+                if (profile.gpuVideoPipeline && tier != com.zeez.zecam.camera.HardwareCapabilities.SocTier.ENTRY) {
+                    videoHdrEnabled = true
+                    camera.videoHdrEnabled = true
+                }
+            }
+            val backLabels = discovered.filter { !it.front }.map { it.label }.toMutableList()
+            if (backLabels.none { it.startsWith("2") }) {
+                val insertIdx = backLabels.indexOfFirst {
+                    (it.removeSuffix("×").toFloatOrNull() ?: 1f) > 2.0f
+                }
+                if (insertIdx >= 0) backLabels.add(insertIdx, "2×") else backLabels.add("2×")
+            }
+            val features = buildList {
+                if (can60) {
+                    add(if (camera.effectiveHighFpsMaxWidth() >= 2560 && !effectiveDualZoomVideo()) "2K HDR 60fps" else "HDR 60fps")
+                } else {
+                    add("HDR 30fps")
+                }
+                if (backLabels.isNotEmpty()) {
+                    add("Lensa ${backLabels.joinToString("/")}")
+                }
+                if (gyroStabilizer.isAvailable) {
+                    add("Gyro EIS")
+                }
+            }.joinToString(" • ")
+
+            prefs.edit {
+                putInt(PREF_HW_CAP_VERSION, CURRENT_HW_CAP_VERSION)
+                if (isFirstInstall) {
+                    putBoolean(PREF_VIDEO_HDR, videoHdrEnabled)
+                }
+            }
+            Log.i(
+                TAG,
+                "Hardware capability check complete: tier=$tier, 60fpsMaxW=${camera.mainBack60FpsMaxWidth}, " +
+                    "uwPhys=${camera.ultraWidePhysicalId}, uw60=${camera.ultraWide60FpsSupported}, " +
+                    "lenses=${discovered.map { "${it.key}:${it.cameraId}/${it.physicalId}@${it.label}" }}",
+            )
+            if (isFirstInstall) {
+                Toast.makeText(this, getString(R.string.hw_caps_detected, features), Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -677,9 +758,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun supportsVideo60Hdr(): Boolean =
         profile.video60HdrMode ||
-            (profile.id == DeviceProfile.Id.UNIVERSAL &&
-                profile.gpuVideoPipeline &&
-                camera.universalHighFpsMaxWidth >= 1280 &&
+            (profile.gpuVideoPipeline &&
+                camera.supports60FpsVideo() &&
                 !camera.hfpsRefused)
 
     /**
@@ -854,8 +934,15 @@ class MainActivity : AppCompatActivity() {
         val low = minOf(a, b)
         val high = maxOf(a, b)
         val last = dualStops.size - 2
+        val pairUpper = if (dualPair == 0 && dualStops.size >= 3) {
+            // Pair 0 (0.6x + 1x) renders 1x..2x digitally from the live 1x Main sensor with 0ms
+            // stall (5x Tele doesn't crossfade in until 4.0x), avoiding unnecessary session swaps.
+            maxOf(dualStops[dualPair + 1].first / PAIR_TOLERANCE, DUAL_PAIR0_COVER_MAX)
+        } else {
+            dualStops[dualPair + 1].first / PAIR_TOLERANCE
+        }
         return (dualPair == 0 || low >= dualStops[dualPair].first * PAIR_TOLERANCE) &&
-            (dualPair == last || high <= dualStops[dualPair + 1].first / PAIR_TOLERANCE)
+            (dualPair == last || high <= pairUpper)
     }
 
     /** The pair a zoom from [a] to [b] needs: the streaming one if it covers that, else the one around the middle. */
@@ -1300,6 +1387,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun startCameraIfReady() {
         if (cameraStarted || !hasPermissions() || !binding.viewFinder.isAvailable) return
+        ensureHardwareCapabilitiesProbed()
         cameraStarted = true
 
         cameraJob = lifecycleScope.launch {
@@ -1312,19 +1400,26 @@ class MainActivity : AppCompatActivity() {
                 val wantHlock = profile.horizonLockSupported && mode == Mode.VIDEO && !currentLens.front &&
                     horizonLockEnabled && gyroStabilizer.isHorizonLockAvailable
                 val wantSwGyroForNoHwEis = mode == Mode.VIDEO && !currentLens.front &&
-                    currentLens.cameraId in profile.noHwEisCameraIds && camera.videoStabilizationEnabled
+                    camera.isNoHwEisCamera(currentLens.cameraId) && camera.videoStabilizationEnabled
                 val wantLiteGpu = liteGpu && profile.gpuVideoPipeline &&
                     mode == Mode.VIDEO && !currentLens.front &&
                     (videoHdrEnabled || wantHlock || wantSwGyroForNoHwEis)
-                val allowUwIn60 = want60 && !wantHlock && camera.ultraWide60FpsSupported && !camera.hfpsRefused
+                val mainCamId = camera.lenses.firstOrNull { it.key == "main" }?.cameraId
+                val isStandaloneUw = !currentLens.front && mainCamId != null &&
+                    currentLens.cameraId != mainCamId && currentLens.zoomFactor < 0.95f
+                val allowUwIn60 = want60 && !wantHlock && !camera.hfpsRefused &&
+                    (camera.ultraWide60FpsSupported || (isStandaloneUw && camera.standaloneUw60FpsSupported))
                 // Simultaneous Dual Physical Stream (0.6x UW + 1x Main) at 60fps on flagship devices!
                 // Both sensors stream together at 1080p60 so OpenCV phaseCorrelate continuously
-                // centers 0.6x onto 1x with calibrated scale & color match and smooth 0.78x..0.96x blend.
-                val wantDual60 = allowUwIn60 && dualCapable && DUAL_ZOOM_ENABLED && !dualRefused
-                if ((wantHlock || (want60 && !allowUwIn60)) && !currentLens.front && currentLens.key != "main") {
+                // centers 0.6x onto 1x with calibrated scale & color match and smooth 0.86x..0.96x blend.
+                val wantDual60 = want60 && !wantHlock && camera.ultraWide60FpsSupported &&
+                    !camera.hfpsRefused && !isStandaloneUw && dualCapable && DUAL_ZOOM_ENABLED && !dualRefused
+                if (wantHlock && !currentLens.front && currentLens.key != "main") {
                     camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
-                } else if (allowUwIn60 && !currentLens.front && currentLens.zoomFactor > 1.05f) {
+                } else if (want60 && !currentLens.front && currentLens.zoomFactor > 1.05f) {
                     // 5x Tele belongs to 30p dual-zoom; reset 5x to 1x while preserving 0.6x or 1x in 60p HDR.
+                    camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
+                } else if (want60 && !allowUwIn60 && !isStandaloneUw && !currentLens.front && currentLens.key != "main") {
                     camera.lenses.firstOrNull { it.key == "main" }?.let { currentLens = it }
                 }
                 val wantMainDefault60 = profile.mainVideoTargetFps >= CameraController.HIGH_VIDEO_FPS &&
@@ -1375,7 +1470,7 @@ class MainActivity : AppCompatActivity() {
                 val singleMainPipeline = profile.gpuVideoPipeline && wantSingleMain && !wantHlg10 && mode == Mode.VIDEO &&
                     !currentLens.front && info.zoomRange != null
                 val initZoomForPair = if (wantHlock) 1f else (camera.zoom ?: 1f)
-                val selectedPair = if (stops.size >= 3 && initZoomForPair >= DUAL_IN_SWITCH_FACTOR) {
+                val selectedPair = if (stops.size >= 3 && initZoomForPair >= DUAL_PINCH_UP_FACTOR) {
                     1
                 } else {
                     0
@@ -1419,11 +1514,18 @@ class MainActivity : AppCompatActivity() {
                 val usePhotoFilterGl = mode == Mode.PHOTO
                 // Sensor sizes are landscape; the UI is locked to portrait. The camera rotates its
                 // own buffers for the preview, the pipeline draws an upright (portrait) one.
-                // On 2-core mid-range GPUs (liteGpu), cap viewfinder buffer at 540x960
-                // for 1080p streams (4x fewer shaded preview pixels) and full 720x1280 for 720p60.
+                // Cap live TextureView buffer at 720p during 60fps GPU video (56% less SurfaceFlinger
+                // UI composition bandwidth while recorded MP4 keeps full 1080p60 / 2K60 resolution!),
+                // and at 540x960 on 2-core mid-range GPUs for 1080p30.
                 val bufferSize = when {
-                    usePipeline && liteGpu && previewSize.height > 720 ->
+                    usePipeline && liteGpu && info.videoFps < CameraController.HIGH_VIDEO_FPS && previewSize.height > 720 ->
                         android.util.Size((previewSize.height / 2).coerceAtLeast(360), (previewSize.width / 2).coerceAtLeast(640))
+                    usePipeline && info.videoFps >= CameraController.HIGH_VIDEO_FPS && previewSize.height > 720 -> {
+                        val scale = 720f / previewSize.height.toFloat()
+                        val w = ((previewSize.height * scale).roundToInt() and 1.inv()).coerceAtLeast(720)
+                        val h = ((previewSize.width * scale).roundToInt() and 1.inv()).coerceAtLeast(1280)
+                        android.util.Size(w, h)
+                    }
                     usePipeline -> android.util.Size(previewSize.height, previewSize.width)
                     usePhotoFilterGl -> uprightPreview
                     else -> previewSize
@@ -1623,6 +1725,12 @@ class MainActivity : AppCompatActivity() {
                 // recover cleanly back onto the primary main camera so the app never gets stuck.
                 val mainLens = camera.lenses.firstOrNull { it.key == "main" }
                 if (mainLens != null && currentLens.cameraId != mainLens.cameraId && !currentLens.front) {
+                    if (mode == Mode.VIDEO && !camera.isNoHwEisCamera(currentLens.cameraId)) {
+                        Log.w(TAG, "Auxiliary camera ${currentLens.cameraId} refused HW EIS, retrying with Gyro EIS")
+                        camera.markNoHwEisCamera(currentLens.cameraId)
+                        restartCamera(RECOVERY_DELAY_MS)
+                        return@launch
+                    }
                     Log.w(TAG, "Auxiliary camera ${currentLens.cameraId} refused, falling back to main")
                     currentLens = mainLens
                     currentZoom = null
@@ -2206,6 +2314,8 @@ class MainActivity : AppCompatActivity() {
         const val PREF_WATERMARK_STYLE = "photo_watermark_style"
         const val PREF_NR_MODE = "nr_mode"
         const val PREF_EDGE_MODE = "edge_mode"
+        const val PREF_HW_CAP_VERSION = "hw_cap_version"
+        const val CURRENT_HW_CAP_VERSION = 2
         const val VIDEO_MODE_UW_MAIN = 0
         const val VIDEO_MODE_MAIN_TELE = 1
         const val VIDEO_MODE_MAIN_60 = 2
@@ -2233,8 +2343,10 @@ class MainActivity : AppCompatActivity() {
         const val DUAL_BOUNDARY_TOLERANCE = 1.12f
         // 0.6x -> 5x: swap 0.6x out for 5x right after entering 1x (~1.08x).
         const val DUAL_IN_SWITCH_FACTOR = 1.08f
-        // Manual pinch/dial above 1.15x while in Pair 0 automatically activates Pair 1 (1x + 5x).
-        const val DUAL_PINCH_UP_FACTOR = 1.15f
+        // Pair 0 (0.6x + 1x) covers 0.6x..2.05x directly on the live 1x Main sensor; manual
+        // pinch/dial above 2.15x while in Pair 0 automatically activates Pair 1 (1x + 5x).
+        const val DUAL_PAIR0_COVER_MAX = 2.05f
+        const val DUAL_PINCH_UP_FACTOR = 2.15f
         // 5x -> 0.6x: swap 5x out for 0.6x right after Tele fades out onto 1x (~4.25x).
         const val DUAL_OUT_SWITCH_FACTOR = 0.85f
         const val DUAL_IN_PAIR_SWITCH_MIN_MS = 950L

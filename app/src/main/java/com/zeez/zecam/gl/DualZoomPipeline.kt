@@ -169,6 +169,7 @@ class DualZoomPipeline(
     private var previewSize = Size(1, 1)
     private var encoderEgl: EGLSurface? = null
     private var copyProgram: OesCopyProgram? = null
+    private var passthroughProgram: Passthrough2dProgram? = null
     private var compositeProgram = 0
     private var aPosLoc = -1
     private var uWideLoc = -1
@@ -185,6 +186,7 @@ class DualZoomPipeline(
     // Multi-pass GPU Smart HDR + Variance-Clamped Temporal Noise Reduction + Telemetry HUD burn-in.
     private val uprightOutputSize = if (sensorOrientation % 180 == 0) outputSize else Size(outputSize.height, outputSize.width)
     private val compTarget = GlTarget()
+    private val postTarget = GlTarget()
     private val tnrTargets = arrayOf(GlTarget(), GlTarget())
     private val illumPre = GlTarget()
     private val illumBox = GlTarget()
@@ -274,6 +276,8 @@ class DualZoomPipeline(
     private val lumaInFlight = AtomicBoolean(false)
     private var lumaFrameCounter = 0L
     private var recordPreviewParity = false
+    private var deferAlignComplete = false
+    private var deferAlignKick = false
 
     private val sensorMat3 = toSensorMat3(sensorOrientation)
     // Index of the 1x main lens in [stops]: both 0.6x (wide) and 5x (tele) are centered onto it.
@@ -426,6 +430,7 @@ class DualZoomPipeline(
         egl = EglCore()
         choreographer = Choreographer.getInstance()
         copyProgram = OesCopyProgram()
+        passthroughProgram = Passthrough2dProgram()
         compositeProgram = glProgram(QUAD_VERTEX, COMPOSITE_FRAGMENT)
         aPosLoc = GLES30.glGetAttribLocation(compositeProgram, "aPos")
         uWideLoc = GLES30.glGetUniformLocation(compositeProgram, "uWide")
@@ -489,6 +494,7 @@ class DualZoomPipeline(
         blitUHlgInputLoc = GLES30.glGetUniformLocation(blitProgram, "uHlgInput")
 
         if (isDual) compTarget.allocate(uprightOutputSize)
+        postTarget.allocate(uprightOutputSize)
         if (useTnrPass) tnrTargets.forEach { it.allocate(uprightOutputSize) }
         illumPre.allocate(ILLUM_PRE_SIZE)
         illumBox.allocate(ILLUM_SIZE)
@@ -720,6 +726,7 @@ class DualZoomPipeline(
                 illumB.release()
                 illumPrev.release()
                 compTarget.release()
+                postTarget.release()
                 tnrTargets.forEach { it.release() }
                 if (hudTexture != 0) {
                     GLES30.glDeleteTextures(1, intArrayOf(hudTexture), 0)
@@ -746,6 +753,8 @@ class DualZoomPipeline(
                 listOfNotNull(refMat, teleMat, scaledMat, window).forEach { it.release() }
                 copyProgram?.release()
                 copyProgram = null
+                passthroughProgram?.release()
+                passthroughProgram = null
                 if (compositeProgram != 0) {
                     GLES30.glDeleteProgram(compositeProgram)
                     compositeProgram = 0
@@ -777,7 +786,12 @@ class DualZoomPipeline(
         val preview = previewEgl ?: return
         val copy = copyProgram ?: return
         egl.makeCurrent(preview)
-        if (directOesMode) {
+        val curZ = displayZoom ?: stops.getOrElse(pair) { 1f }
+        val lazyLatchHidden = targetFps >= 60 && isDual && (
+            (index == pair && smoothTeleMix >= 0.999f && curZ >= stops.getOrElse(pair + 1) { 1f } * 0.985f) ||
+                (index == pair + 1 && smoothTeleMix in 0f..0.001f && curZ <= stops.getOrElse(pair) { 0.6f } * 1.15f)
+            )
+        if (directOesMode || lazyLatchHidden) {
             inputs[index].latchOnly()
         } else {
             inputs[index].update(copy)
@@ -876,21 +890,24 @@ class DualZoomPipeline(
             pair >= mainIndex -> ALIGN_EVERY_FRAMES_MAIN
             else -> ALIGN_EVERY_FRAMES_UW
         }
-        // Complete any pending zero-stall async alignment PBO DMA once 2 frames have elapsed
-        // (guaranteed GPU-complete -> 0.00ms flush stall, eliminating periodic 25-33ms frame drops).
+        // Defer PBO map/readback until AFTER egl.swap(encoder) inside render() at 60fps so
+        // glMapBufferRange NEVER flushes an in-flight frame before the encoder swap!
         alignClockFrame++
-        if (alignPending && alignClockFrame - alignPendingFrame >= 2L) {
-            completeAlignmentAsync()
-        }
+        val wantComplete = alignPending && alignClockFrame - alignPendingFrame >= 2L
         val syncOkForAlign = targetFps < 60 || sensorsSynced || unsyncedFramesInRow >= 8
         val allowAlignNow = zoomSteady && !midCrossfade && syncOkForAlign &&
             !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
-        if (live && zoomSteady && !midCrossfade && syncOkForAlign && !alignPending &&
+        val wantKick = live && zoomSteady && !midCrossfade && syncOkForAlign && (!alignPending || wantComplete) &&
             (!a.aligned || !a.firstShiftLocked || a.needsRefresh || allowAlignNow)
-        ) {
-            kickAlignmentAsync(alignClockFrame)
+        if (targetFps >= 60) {
+            deferAlignComplete = wantComplete
+            deferAlignKick = wantKick
+            render(fromCamera = true, preview = true)
+        } else {
+            if (wantComplete) completeAlignmentAsync()
+            if (wantKick && !alignPending) kickAlignmentAsync(alignClockFrame)
+            render(fromCamera = true, preview = true)
         }
-        render(fromCamera = true, preview = true)
     }
 
     private fun isLive(index: Int) = inputs[index].frames > pairMarks[index]
@@ -959,6 +976,10 @@ class DualZoomPipeline(
             }
             renderedZoom = displayZoom ?: 0f
             params = layers(rPair, zoom, now)
+            copyProgram?.let { cp ->
+                if (params.teleMix < 0.999f) inputs[rPair].ensureUpright(cp)
+                if (params.teleMix > 0.001f) inputs[rPair + 1].ensureUpright(cp)
+            }
             wideTex = inputs[rPair].upright.texture
             teleTex = inputs[rPair + 1].upright.texture
         } else {
@@ -1061,10 +1082,12 @@ class DualZoomPipeline(
             (effective1xZoom / singleOpticalBase.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
         } else {
             // Smooth continuous interpolation of active optical stop across the crossfade
-            // (eliminates the 1-frame RCAS sharpening step at teleMix == 0.5).
+            // (eliminates the 1-frame RCAS sharpening step at teleMix == 0.5). At 60fps, include
+            // compScaleFactor so RCAS recovers 100% of safeScale + EIS resampling crispness!
             val m = params.teleMix.coerceIn(0f, 1f)
             val activeStop = stops[rPair] + (stops[rPair + 1] - stops[rPair]) * m
-            (zoom / activeStop.coerceAtLeast(0.1f)).coerceIn(1f, 5f)
+            val scaleComp = if (targetFps >= 60) params.compScaleFactor.coerceIn(0.65f, 1f) else 1f
+            (zoom / (activeStop * scaleComp).coerceAtLeast(0.1f)).coerceIn(1f, 5f)
         }
         lastUwBoost = if (!isDual) {
             if (effective1xZoom < 0.98f) 1f else 0f
@@ -1113,18 +1136,21 @@ class DualZoomPipeline(
         }
 
         var outputTex = 0
+        var runDeferredOesMeter = false
+        var runDeferredDualMeter = false
         if (needBlit) {
             egl.makeCurrent(previewSurface)
             if (directOesMode) {
                 // Zero-copy single-pass direct-OES path:
                 // Zero glReadPixels stalls and zero intermediate FBO passes for Rec.709 HDR/SDR
                 // (metadata-driven updateToneFromExposureMeta takes 0.000 ms on the GL thread).
+                val tickIdx = lumaFrameCounter++
                 val runHlgLuma = hlg10Input && !forceFastTnr && fromCamera &&
-                    (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)
-                if (!hlg10Input && fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES_60 == 0L)) {
+                    (tickIdx % LUMA_EVERY_FRAMES_60 == 6L)
+                if (!hlg10Input && fromCamera && (tickIdx % LUMA_EVERY_FRAMES_60 == 6L)) {
                     updateToneFromExposureMeta()
                     if (usePost) {
-                        meterHighlightsAsyncOes()
+                        runDeferredOesMeter = true
                     }
                 }
                 if (runHlgLuma) {
@@ -1158,12 +1184,18 @@ class DualZoomPipeline(
                     inputs[0].upright.texture
                 }
 
-                // Zero-stall metadata tone + async 2-PBO extreme-highlight metering.
+                // Zero-stall metadata tone + staggered async 2-PBO extreme-highlight metering
+                // (deferred until AFTER egl.swap(encoder) at 60fps so glMapBufferRange never stalls).
                 val lumaModulo = if (targetFps >= 60) LUMA_EVERY_FRAMES_60 else LUMA_EVERY_FRAMES
-                if (fromCamera && (lumaFrameCounter++ % lumaModulo == 0L)) {
+                val lumaRem = if (targetFps >= 60) 6L else 0L
+                if (fromCamera && (lumaFrameCounter++ % lumaModulo == lumaRem)) {
                     updateToneFromExposureMeta()
                     if (usePost) {
-                        meterHighlightsAsyncDual(params, wideTex, teleTex)
+                        if (targetFps >= 60) {
+                            runDeferredDualMeter = true
+                        } else {
+                            meterHighlightsAsyncDual(params, wideTex, teleTex)
+                        }
                     }
                 }
 
@@ -1195,6 +1227,25 @@ class DualZoomPipeline(
             updateToneFromExposureMeta()
         }
 
+        // On 2-core mid-range GPUs (forceFastTnr) recording at 60fps, update viewfinder at 30 Hz
+        // while encoding 100% of camera frames at 60.0 fps; flagship GPUs keep 60 Hz preview + 60fps encode.
+        val drawPreview = preview && !(forceFastTnr && targetFps >= 60 && shouldEncode && run {
+            recordPreviewParity = !recordPreviewParity
+            recordPreviewParity
+        })
+
+        // When both encoding and drawing preview with post-processing, run the heavy 5-tap
+        // HDR + RCAS + 3D Homography EIS fragment shader ONCE into postTarget, then 1-tap rotate
+        // into the encoder (~0.12ms) and hardware-DMA glBlitFramebuffer into the viewfinder (~0.10ms).
+        val pass2d = passthroughProgram
+        val sharedPost = shouldEncode && drawPreview && needBlit && pass2d != null
+        if (sharedPost) {
+            egl.makeCurrent(previewSurface)
+            postTarget.bind()
+            blitWithOptionalHud(outputTex, uprightOutputSize, IDENTITY_MAT3, showHud = false, applyHdr = usePost)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+        }
+
         // Encode FIRST so the recorded MP4 NEVER waits on TextureView / SurfaceFlinger preview swaps.
         if (shouldEncode) {
             val enc = encoder!!
@@ -1207,7 +1258,10 @@ class DualZoomPipeline(
             }
             egl.makeCurrent(enc)
             telemetry?.logFrame()
-            if (needBlit) {
+            if (sharedPost) {
+                GLES30.glViewport(0, 0, outputSize.width, outputSize.height)
+                pass2d!!.draw(postTarget.texture, sensorMat3)
+            } else if (needBlit) {
                 blitWithOptionalHud(outputTex, outputSize, sensorMat3, showHud = false, applyHdr = usePost)
             } else {
                 composite(outputSize, sensorMat3, params, wideTex, teleTex)
@@ -1215,20 +1269,47 @@ class DualZoomPipeline(
             egl.swap(enc, encodeNs)
             lastEncodedNs = encodeNs
         }
-        // On 2-core mid-range GPUs (forceFastTnr) recording at 60fps, update viewfinder at 30 Hz
-        // while encoding 100% of camera frames at 60.0 fps; flagship GPUs keep 60 Hz preview + 60fps encode.
-        val drawPreview = preview && !(forceFastTnr && targetFps >= 60 && shouldEncode && run {
-            recordPreviewParity = !recordPreviewParity
-            recordPreviewParity
-        })
         if (drawPreview) {
             egl.makeCurrent(previewSurface)
-            if (needBlit) {
+            if (sharedPost) {
+                GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, postTarget.framebuffer)
+                GLES30.glBindFramebuffer(GLES30.GL_DRAW_FRAMEBUFFER, 0)
+                val filter = if (uprightOutputSize == previewSize) GLES30.GL_NEAREST else GLES30.GL_LINEAR
+                GLES30.glBlitFramebuffer(
+                    0, 0, uprightOutputSize.width, uprightOutputSize.height,
+                    0, 0, previewSize.width, previewSize.height,
+                    GLES30.GL_COLOR_BUFFER_BIT, filter,
+                )
+                GLES30.glBindFramebuffer(GLES30.GL_READ_FRAMEBUFFER, 0)
+            } else if (needBlit) {
                 blitWithOptionalHud(outputTex, previewSize, IDENTITY_MAT3, showHud = false, applyHdr = usePost)
             } else {
                 composite(previewSize, IDENTITY_MAT3, params, wideTex, teleTex)
             }
             egl.swap(previewSurface, outNs)
+        }
+
+        // Run deferred async PBO metering & alignment AFTER both encoder and preview swaps so
+        // glMapBufferRange / glReadPixels NEVER delay frame presentation or encoder timestamps!
+        if (runDeferredOesMeter || runDeferredDualMeter || deferAlignComplete || deferAlignKick) {
+            egl.makeCurrent(previewSurface)
+            if (runDeferredOesMeter) {
+                meterHighlightsAsyncOes()
+            } else if (runDeferredDualMeter) {
+                copyProgram?.let { cp ->
+                    if (params.teleMix < 0.999f) inputs[rPair].ensureUpright(cp)
+                    if (params.teleMix > 0.001f) inputs[rPair + 1].ensureUpright(cp)
+                }
+                meterHighlightsAsyncDual(params, wideTex, teleTex)
+            }
+            if (deferAlignComplete) {
+                deferAlignComplete = false
+                completeAlignmentAsync()
+            }
+            if (deferAlignKick) {
+                deferAlignKick = false
+                if (!alignPending) kickAlignmentAsync(alignClockFrame)
+            }
         }
         lastOutNs = outNs
         lastOutWallNs = now
@@ -1566,11 +1647,14 @@ class DualZoomPipeline(
                     val ettrNorm = (-ettrContinuousEv / 1.25f).coerceIn(0f, 1f)
                     targetHiCompress = (0.12f + maxOf(skyHeat, ettrNorm * 0.65f) * (0.28f + uwFactor * 0.18f)).coerceIn(0.10f, 0.56f)
 
-                    // Quantize cleanly to 1/6 EV steps with 260ms AE settle lock (max 1 step normally,
-                    // 2 steps only on huge >18% blown-sky entrance) -> smooth glide with zero flicker.
-                    val step = 1f / 6f
+                    // Quantize cleanly to 1/6 EV steps (1/3 EV minimum delta while recording at 60fps
+                    // with 700ms settle lock so setRepeatingRequest NEVER causes periodic HAL bubbles!).
+                    val recording60 = targetFps >= 60 && encoderEgl != null
+                    val step = if (recording60) 1f / 3f else 1f / 6f
+                    val minDelta = if (recording60) 0.24f else 0.115f
+                    val minSettleMs = if (recording60) 700L else 260L
                     val delta = ettrContinuousEv - ettrEvPull
-                    if (abs(delta) >= 0.115f && nowMs - lastEttrStepMs >= 260L) {
+                    if (abs(delta) >= minDelta && nowMs - lastEttrStepMs >= minSettleMs) {
                         val maxJump = if (delta < 0f && clipPct >= 18f) step * 2f else step
                         val clampedStep = delta.coerceIn(-maxJump, step)
                         val quantized = (kotlin.math.round((ettrEvPull + clampedStep) / step) * step).coerceIn(-maxPull, 0f)
@@ -1785,7 +1869,11 @@ class DualZoomPipeline(
         val dtMixSec = if (lastMixWallNs == 0L) 0.016f else ((nowNs - lastMixWallNs) * 1e-9f).coerceIn(0.001f, 0.06f)
         lastMixWallNs = nowNs
         val teleMix = if (smoothTeleMix < 0f) {
-            smoothTeleMix = rawTeleMix
+            // Wait for the tele lens's first frame before latching initial smoothTeleMix when
+            // starting at >= 1x so pacer doesn't briefly lock onto 0.6x UW on startup frame 1.
+            if (teleReady || zoom < rTeleStop * switchStart) {
+                smoothTeleMix = rawTeleMix
+            }
             rawTeleMix
         } else {
             val tau = if (targetFps >= 60) TELE_MIX_TAU_SEC_60 else TELE_MIX_TAU_SEC
@@ -2027,6 +2115,7 @@ class DualZoomPipeline(
             teleGainG = 1f + (invG - 1f) * teleTint
             teleGainB = 1f + (invB - 1f) * teleTint
             this.teleMix = teleMix
+            this.compScaleFactor = compScaleFactor
             effectiveGyroZoom = zoom / compScaleFactor.coerceAtLeast(0.5f)
         }
     }
@@ -2045,6 +2134,7 @@ class DualZoomPipeline(
         var teleGainG: Float = 1f,
         var teleGainB: Float = 1f,
         var teleMix: Float = 0f,
+        var compScaleFactor: Float = 1f,
         var effectiveGyroZoom: Float = 1f,
     )
 
@@ -2089,6 +2179,10 @@ class DualZoomPipeline(
         val alignPair = pair
         val aSnap = alignments[alignPair]
         val curScaleFix = aSnap.scaleFix
+        copyProgram?.let { cp ->
+            wide.ensureUpright(cp)
+            tele.ensureUpright(cp)
+        }
         val wideTex = wide.upright.texture
         val teleTex = tele.upright.texture
         // Always capture refSmall at pure stateless (0, 0) shift so phaseCorrelate NEVER falls
@@ -2452,13 +2546,13 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
         const val ALIGN_EVERY_FRAMES_HIDDEN = 8L
-        const val ALIGN_EVERY_FRAMES_60 = 16L
+        const val ALIGN_EVERY_FRAMES_60 = 24L
         const val DUAL_SYNC_MAX_SKEW_NS = 10_500_000L
         const val TELE_MIX_TAU_SEC = 0.068f
         // Silky iPhone-style 60fps optical switchover (~7-8 frames across 0.86..0.96, zero ghosting).
         const val TELE_MIX_TAU_SEC_60 = 0.020f
         const val LUMA_EVERY_FRAMES = 3L
-        const val LUMA_EVERY_FRAMES_60 = 6L
+        const val LUMA_EVERY_FRAMES_60 = 12L
         const val TONE_SMOOTH_ALPHA = 0.030f
         const val HUD_UPDATE_NS = 180_000_000L
         const val SMALL_W = 96
@@ -2489,7 +2583,7 @@ class DualZoomPipeline(
         const val MAX_ANCHOR_SHIFT = 0.20f
         // Constant UW edge-safety shift budget so Pair 0 safeScale NEVER fluctuates or zooms 1x/0.6x.
         const val FIXED_UW_SHIFT_BUDGET = 0.145f
-        const val FIXED_UW_SHIFT_BUDGET_60 = 0.072f
+        const val FIXED_UW_SHIFT_BUDGET_60 = 0.068f
         const val UW_SHIFT_DEADBAND = 0.005f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f
@@ -2736,12 +2830,12 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     float localRange = yMax - yMin;
     float yAvg = (yN + yS + yE + yW) * 0.25;
 
-    // 1. ISO-gated shadow-aware denoise (ZERO daylight luma blur!):
-    //    At ISO <= 145 bright daylight (lowLightGate == 0), lumaNr is strictly 0.0 so fine foliage,
-    //    leaves, masonry, and distant textures stay razor-sharp; denoise activates only as ISO rises.
+    // 1. ISO-gated shadow-aware denoise (ZERO daylight/midtone luma blur!):
+    //    Hardware ISP 3DNR already cleans temporal luma noise without spatial smear, so shader
+    //    lumaNr activates gently ONLY in deep high-ISO shadows (keeping 60fps motion razor-sharp!).
     float isoNorm = clamp((uNoiseFloor - 0.008) / 0.036, 0.0, 1.0);
-    float lowLightGate = smoothstep(0.04, 0.24, isoNorm);
-    float darkMask = 1.0 - smoothstep(0.04, 0.34, yC);
+    float lowLightGate = smoothstep(0.18, 0.56, isoNorm);
+    float darkMask = 1.0 - smoothstep(0.03, 0.24, yC);
     float hdrLiftBoost = (uHdrOn != 0) ? clamp((uEvPull + uShadowLift) * 0.24, 0.0, 0.26) : 0.0;
     float nf = max(uNoiseFloor, 0.006);
     float invSigC = 1.0 / (nf * mix(2.4, 5.2 + hdrLiftBoost * 1.8, darkMask) + 0.008);
@@ -2755,34 +2849,34 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     vec3 avgChroma = (cChroma
         + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
         + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
-    float chromaNr = clamp((darkMask * (0.14 + hdrLiftBoost * 0.24) + isoNorm * (0.28 + darkMask * 0.36)) * uToneB.x, 0.0, 0.80);
+    float chromaNr = clamp((darkMask * (0.16 + hdrLiftBoost * 0.24) + isoNorm * (0.28 + darkMask * 0.36)) * uToneB.x, 0.0, 0.80);
     vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
 
-    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.2 + hdrLiftBoost * 0.8), localRange);
-    float lumaNr = grainGate * lowLightGate * clamp((0.08 + darkMask * (0.24 + hdrLiftBoost * 0.22) + isoNorm * 0.28) * uToneB.x, 0.0, 0.65);
+    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (1.9 + hdrLiftBoost * 0.6), localRange);
+    float lumaNr = grainGate * lowLightGate * darkMask * clamp((0.18 + hdrLiftBoost * 0.18 + isoNorm * 0.22) * uToneB.x, 0.0, 0.34);
     float cleanY = mix(yC, yAvg, lumaNr);
 
     // 2. Crisp Halo-Free Contrast-Adaptive Detail (Noise-Gated RCAS) with skin-pore protection:
-    //    Recovers full micro-detail from EIS crop resampling, 0.6x UW optics, and digital zoom
-    //    without white edge ringing or gritty skin noise.
+    //    Recovers full micro-detail from safeScale + EIS crop resampling, 0.6x UW optics, and
+    //    2x digital zoom without white edge ringing or gritty skin noise.
     float deltaY = 0.0;
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float cropT = clamp((uDigitalCrop - 1.08) / 2.2, 0.0, 1.0);
-        float eisBoost = (uEisScale < 0.999) ? 0.24 : 0.16;
-        float baseDetail = max(mix(eisBoost, 0.48, cropT), uwBoost * 0.36);
-        float detailAmt = baseDetail * (1.0 - isoNorm * 0.42) * (1.0 - skinW * 0.65) * uToneB.y;
-        float edgeMask = smoothstep(nf * 0.95, nf * 3.2, localRange);
-        float lumaMask = smoothstep(0.05, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
+        float cropT = clamp((uDigitalCrop - 1.04) / 1.9, 0.0, 1.0);
+        float eisBoost = (uEisScale < 0.999) ? 0.28 : 0.18;
+        float baseDetail = max(mix(eisBoost, 0.54, cropT), uwBoost * 0.38);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.32) * (1.0 - skinW * 0.65) * uToneB.y;
+        float edgeMask = smoothstep(nf * 0.90, nf * 3.0, localRange);
+        float lumaMask = smoothstep(0.05, 0.20, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.5);
         float highPass = cleanY - yAvg;
         // Asymmetric backlit silhouette guard: prevents bright white outline ringing on sky pixels
         // touching dark utility poles/wires/roofs while keeping mid-contrast textures razor-sharp.
         float silEdge = smoothstep(0.22, 0.48, localRange);
         float brightGuard = (highPass > 0.0) ? (1.0 - silEdge * 0.72) : (1.0 - silEdge * 0.28);
-        float maxBoost = max(mix(0.042, 0.078, cropT), uwBoost * 0.055) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.1, -maxBoost, maxBoost);
+        float maxBoost = max(mix(0.050, 0.085, cropT), uwBoost * 0.058) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.15, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
@@ -3014,8 +3108,8 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     float yAvg = (yN + yS + yE + yW) * 0.25;
 
     float isoNorm = clamp((uNoiseFloor - 0.008) / 0.036, 0.0, 1.0);
-    float lowLightGate = smoothstep(0.04, 0.24, isoNorm);
-    float darkMask = 1.0 - smoothstep(0.04, 0.34, yC);
+    float lowLightGate = smoothstep(0.18, 0.56, isoNorm);
+    float darkMask = 1.0 - smoothstep(0.03, 0.24, yC);
     float hdrLiftBoost = (uHdrOn != 0) ? clamp((uEvPull + uShadowLift) * 0.24, 0.0, 0.26) : 0.0;
     float nf = max(uNoiseFloor, 0.006);
     float invSigC = 1.0 / (nf * mix(2.4, 5.2 + hdrLiftBoost * 1.8, darkMask) + 0.008);
@@ -3029,31 +3123,31 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     vec3 avgChroma = (cChroma
         + (n - vec3(yN)) * wN + (s - vec3(yS)) * wS
         + (e - vec3(yE)) * wE + (w - vec3(yW)) * wW) / wSum;
-    float chromaNr = clamp((darkMask * (0.14 + hdrLiftBoost * 0.24) + isoNorm * (0.28 + darkMask * 0.36)) * uToneB.x, 0.0, 0.80);
+    float chromaNr = clamp((darkMask * (0.16 + hdrLiftBoost * 0.24) + isoNorm * (0.28 + darkMask * 0.36)) * uToneB.x, 0.0, 0.80);
     vec3 cleanChroma = mix(cChroma, avgChroma, chromaNr);
 
-    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (2.2 + hdrLiftBoost * 0.8), localRange);
-    float lumaNr = grainGate * lowLightGate * clamp((0.08 + darkMask * (0.24 + hdrLiftBoost * 0.22) + isoNorm * 0.28) * uToneB.x, 0.0, 0.65);
+    float grainGate = 1.0 - smoothstep(nf * 0.85, nf * (1.9 + hdrLiftBoost * 0.6), localRange);
+    float lumaNr = grainGate * lowLightGate * darkMask * clamp((0.18 + hdrLiftBoost * 0.18 + isoNorm * 0.22) * uToneB.x, 0.0, 0.34);
     float cleanY = mix(yC, yAvg, lumaNr);
 
     float deltaY = 0.0;
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float cropT = clamp((uDigitalCrop - 1.08) / 2.2, 0.0, 1.0);
-        float eisBoost = (uEisScale < 0.999) ? 0.24 : 0.16;
-        float baseDetail = max(mix(eisBoost, 0.48, cropT), uwBoost * 0.36);
-        float detailAmt = baseDetail * (1.0 - isoNorm * 0.42) * (1.0 - skinW * 0.65) * uToneB.y;
-        float edgeMask = smoothstep(nf * 0.95, nf * 3.2, localRange);
-        float lumaMask = smoothstep(0.05, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
+        float cropT = clamp((uDigitalCrop - 1.04) / 1.9, 0.0, 1.0);
+        float eisBoost = (uEisScale < 0.999) ? 0.28 : 0.18;
+        float baseDetail = max(mix(eisBoost, 0.54, cropT), uwBoost * 0.38);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.32) * (1.0 - skinW * 0.65) * uToneB.y;
+        float edgeMask = smoothstep(nf * 0.90, nf * 3.0, localRange);
+        float lumaMask = smoothstep(0.05, 0.20, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.5);
         float highPass = cleanY - yAvg;
         // Asymmetric backlit silhouette guard: prevents bright white outline ringing on sky pixels
         // touching dark utility poles/wires/roofs while keeping mid-contrast textures razor-sharp.
         float silEdge = smoothstep(0.22, 0.48, localRange);
         float brightGuard = (highPass > 0.0) ? (1.0 - silEdge * 0.72) : (1.0 - silEdge * 0.28);
-        float maxBoost = max(mix(0.042, 0.078, cropT), uwBoost * 0.055) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.1, -maxBoost, maxBoost);
+        float maxBoost = max(mix(0.050, 0.085, cropT), uwBoost * 0.058) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.15, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);

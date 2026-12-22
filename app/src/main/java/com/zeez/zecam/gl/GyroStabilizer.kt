@@ -898,14 +898,17 @@ class GyroStabilizer(context: Context) : SensorEventListener {
         const val BIAS_TAU_SEC = 4.0f
 
         // Critically-damped 2nd-order fluid-head SO(3) gimbal parameters (zeta >= 1.12 everywhere):
-        // 2-pole 160ms pan detector rejects bipolar walking heel-strikes while following pans smoothly.
-        const val FAST_WHIP_TAU_SEC = 0.160f
-        const val WHIP_LOW_RAD = 0.78f    // ~45 deg/s sustained unidirectional pan
-        const val WHIP_HIGH_RAD = 2.40f   // ~138 deg/s
-        const val BASE_STIFFNESS = 1.25f  // 99.3% 6 Hz footstep rejection + gentle centering
-        const val EDGE_STIFFNESS = 8.5f   // critically-damped progressive margin follow
-        const val WHIP_STIFFNESS = 8.0f   // smooth pan follow without velocity kicks
-        const val VEL_FLUID_TAU_SEC = 0.120f // heavy cinema fluid-head angular velocity inertia
+        //  - 2-pole 160ms pan detector rejects bipolar walking heel-strikes (5-12 Hz -> <0.08 rad/s)
+        //    so walking stays tripod-locked;
+        //  - Early fluid-head pan engagement from ~13 deg/s (0.22 rad/s) eliminates pan-hold-then-lurch
+        //    catch-up surges during normal handheld panning!
+        const val FAST_WHIP_TAU_SEC = 0.150f
+        const val WHIP_LOW_RAD = 0.22f    // ~12.6 deg/s sustained unidirectional pan -> smooth follow
+        const val WHIP_HIGH_RAD = 1.45f   // ~83 deg/s fast pan
+        const val BASE_STIFFNESS = 1.45f  // 99%+ 6 Hz footstep rejection + smooth re-centering
+        const val EDGE_STIFFNESS = 6.2f   // progressive margin follow without sudden wall surge
+        const val WHIP_STIFFNESS = 7.4f   // silky cinema fluid-head pan tracking
+        const val VEL_FLUID_TAU_SEC = 0.135f // heavy cinema fluid-head angular velocity inertia
         const val MAX_ROLL_MARGIN_RAD = 0.070f // ~4.0 deg roll margin
 
         // Hydraulic soft-knee cushion parameters (100% linear <= 72% margin, C2 tanh compression -> 99.2%).

@@ -83,13 +83,13 @@ class DualZoomPipeline(
     private var alignPendingFrame = 0L
     private var alignClockFrame = 0L
     private var illumFrameCounter = 0L
-    // iPhone AVCaptureDataOutputSynchronizer-style 60fps dual-sensor frame sync:
-    // Waits ~1-3 ms for the second physical sensor of the same 60Hz VSync exposure before
-    // rendering/aligning so uWide (0.6x) and uTele (1.0x) are NEVER 16.7 ms (1 frame) out of sync.
-    private var lastSyncedEpochNs = 0L
-    private var syncFallbackArmed = false
-    private var syncTimeoutsInRow = 0
-    private val syncFallbackRunnable = Runnable { onSyncFallbackTimeout() }
+    // Strict 1:1 Dominant-Sensor 60fps Hardware Pacer:
+    // Paces every rendered & encoded 60fps frame directly from the currently visible physical
+    // sensor (0.00ms delay, zero stale N-1 duplicates, zero skipped N double-jumps), while
+    // gating background phaseCorrelate alignment on matching exposure timestamps.
+    private var lastCameraPacerTs = 0L
+    private var activePacerIndex = 0
+    private var unsyncedFramesInRow = 0
     // 2-slot ping-pong PBO for zero-stall async extreme-highlight metering (32x56 = 7 KB).
     private val hdrMeterTarget = GlTarget()
     private val hdrPbos = IntArray(2)
@@ -108,7 +108,7 @@ class DualZoomPipeline(
     private val useTnrPass = isDual && targetFps < 60 && !forceFastTnr
     private val encodeIntervalNs = 1_000_000_000L / targetFps.coerceAtLeast(1)
     private val encodeSlackNs = if (targetFps >= 60) 3_000_000L else 6_000_000L
-    private val stallNs = if (targetFps >= 60) 24_000_000L else 45_000_000L
+    private val stallNs = if (targetFps >= 60) 110_000_000L else 45_000_000L
     private val fastTnrMode = targetFps >= 60 || forceFastTnr
     // Zero-copy direct-OES single-pass pipeline for all single-stream video (2K60 HDR, 1080p60,
     // 720p60, and 1x Horizon Lock): eliminates intermediate 2K FBO copies and TNR FBO passes so
@@ -388,10 +388,11 @@ class DualZoomPipeline(
         // double-draws); in live viewfinder preview (not recording), allow 120Hz Choreographer
         // zoom interpolation just like 30fps so tapping 0.6x <-> 1x is VSync-locked butter.
         val allowDisplayTick = targetFps < 60 || encoderEgl == null
-        if (lastOutNs != 0L && ((allowDisplayTick && (zoomMoved || lateFading || lateGliding)) || (encoderEgl != null && stalled))) {
+        val allowStallTick = isDual && targetFps < 60 && encoderEgl != null
+        if (lastOutNs != 0L && ((allowDisplayTick && (zoomMoved || lateFading || lateGliding)) || (allowStallTick && stalled))) {
             render(fromCamera = false, preview = allowDisplayTick && (zoomMoved || lateFading || lateGliding))
         }
-        if ((allowDisplayTick && (displayZoom != renderedZoom || lateFading || lateWideGlideStartNs != 0L)) || (isDual && encoderEgl != null)) {
+        if ((allowDisplayTick && (displayZoom != renderedZoom || lateFading || lateWideGlideStartNs != 0L)) || allowStallTick) {
             choreographer.postFrameCallback(tick)
         } else {
             tickScheduled.set(false)
@@ -404,7 +405,7 @@ class DualZoomPipeline(
 
     private fun startTicking() {
         if (!::choreographer.isInitialized) return
-        if (targetFps >= 60 && encoderEgl != null && !isDual) return
+        if (targetFps >= 60 && encoderEgl != null) return
         if (tickScheduled.compareAndSet(false, true)) {
             if (Thread.currentThread() === thread) {
                 choreographer.postFrameCallback(tick)
@@ -670,10 +671,9 @@ class DualZoomPipeline(
             }
             alignments[index].needsRefresh = true
             alignPending = false
-            handler.removeCallbacks(syncFallbackRunnable)
-            syncFallbackArmed = false
-            lastSyncedEpochNs = 0L
-            syncTimeoutsInRow = 0
+            lastCameraPacerTs = 0L
+            activePacerIndex = index
+            unsyncedFramesInRow = 0
             lateTeleFadePair = -1
             smoothTeleMix = -1f
             onPairLive = onLive
@@ -687,7 +687,7 @@ class DualZoomPipeline(
         egl.disableSwapInterval()
         lastEncodedNs = 0L
         recordPreviewParity = false
-        if (isDual) startTicking()
+        if (isDual && targetFps < 60) startTicking()
     }
 
     override fun stopEncoding() = onGl {
@@ -703,8 +703,6 @@ class DualZoomPipeline(
         runCatching {
             onGl {
                 tickScheduled.set(false)
-                handler.removeCallbacks(syncFallbackRunnable)
-                syncFallbackArmed = false
                 if (::choreographer.isInitialized) choreographer.removeFrameCallback(tick)
                 if (::egl.isInitialized) {
                     encoderEgl?.let(egl::releaseSurface)
@@ -817,41 +815,32 @@ class DualZoomPipeline(
             onPairLive = null
         }
         if (targetFps >= 60) {
-            // iPhone AVCaptureDataOutputSynchronizer-style dual-sensor frame pairing (60fps only;
-            // 30fps below stays 100% untouched): pairs matching VSync exposures from 0.6x and 1.0x
-            // so uWide and uTele are never 16.7ms (1 frame) out of sync during pans or switches.
+            // Strict 1:1 dominant-sensor hardware pacing (60fps only; 30fps below is untouched):
+            // Always trigger render() immediately (0.00ms delay) from the physical sensor that is
+            // currently visible on screen (1.0x when teleMix >= 0.5, 0.6x when teleMix < 0.5),
+            // never rendering a stale visible texture when the hidden secondary sensor fires.
             if (index != pair && index != pair + 1) return
+            val curZoom = displayZoom ?: stops[pair]
+            val preferTele = if (smoothTeleMix >= 0f) {
+                smoothTeleMix >= 0.5f
+            } else {
+                curZoom >= stops[pair + 1] * 0.91f
+            }
+            val pacer = if (preferTele) {
+                if (hasFreshFrame[pair + 1]) pair + 1 else pair
+            } else {
+                if (hasFreshFrame[pair]) pair else pair + 1
+            }
+            if (index != pacer) return
+            val ts = inputs[pacer].timestamp
+            // Guard against a sub-frame (<7ms) double-tick on the single frame where pacer hands off.
+            if (lastCameraPacerTs != 0L && ts - lastCameraPacerTs in -50_000_000L..7_000_000L) return
+            lastCameraPacerTs = ts
+            activePacerIndex = pacer
             val bothFresh = hasFreshFrame[pair] && hasFreshFrame[pair + 1]
-            if (!bothFresh || syncTimeoutsInRow >= 4) {
-                val pacer = if (hasFreshFrame[pair]) pair else if (hasFreshFrame[pair + 1]) pair + 1 else pair
-                if (index != pacer) return
-                proceedDualCameraTick(live = live, sensorsSynced = false)
-                return
-            }
-            val wTs = inputs[pair].timestamp
-            val tTs = inputs[pair + 1].timestamp
-            val newestTs = maxOf(wTs, tTs)
-            val skewNs = abs(wTs - tTs)
-            if (skewNs <= DUAL_SYNC_MAX_SKEW_NS) {
-                if (lastSyncedEpochNs == 0L || newestTs - lastSyncedEpochNs >= DUAL_SYNC_MIN_STEP_NS) {
-                    if (syncFallbackArmed) {
-                        handler.removeCallbacks(syncFallbackRunnable)
-                        syncFallbackArmed = false
-                    }
-                    syncTimeoutsInRow = 0
-                    lastSyncedEpochNs = newestTs
-                    proceedDualCameraTick(live = live, sensorsSynced = true)
-                }
-            } else if (syncFallbackArmed && newestTs - lastSyncedEpochNs >= 22_000_000L) {
-                handler.removeCallbacks(syncFallbackRunnable)
-                syncFallbackArmed = false
-                syncTimeoutsInRow++
-                lastSyncedEpochNs = newestTs
-                proceedDualCameraTick(live = live, sensorsSynced = false)
-            } else if (!syncFallbackArmed && (lastSyncedEpochNs == 0L || newestTs - lastSyncedEpochNs >= DUAL_SYNC_MIN_STEP_NS)) {
-                syncFallbackArmed = true
-                handler.postDelayed(syncFallbackRunnable, DUAL_SYNC_WAIT_MS)
-            }
+            val synced = bothFresh && abs(inputs[pair].timestamp - inputs[pair + 1].timestamp) <= DUAL_SYNC_MAX_SKEW_NS
+            if (synced) unsyncedFramesInRow = 0 else unsyncedFramesInRow++
+            proceedDualCameraTick(live = live, sensorsSynced = synced)
             return
         }
         // Pace from the pair's wide lens once live, falling back to the shared 1x lens while a
@@ -861,20 +850,16 @@ class DualZoomPipeline(
         proceedDualCameraTick(live = live, sensorsSynced = true)
     }
 
-    private fun onSyncFallbackTimeout() {
-        syncFallbackArmed = false
-        if (previewEgl == null || !isDual) return
-        val newestTs = maxOf(inputs[pair].timestamp, inputs[pair + 1].timestamp)
-        if (lastSyncedEpochNs == 0L || newestTs - lastSyncedEpochNs >= DUAL_SYNC_MIN_STEP_NS) {
-            syncTimeoutsInRow++
-            lastSyncedEpochNs = newestTs
-            val live = isLive(pair) && isLive(pair + 1)
-            proceedDualCameraTick(live = live, sensorsSynced = false)
-        }
-    }
-
     private fun proceedDualCameraTick(live: Boolean, sensorsSynced: Boolean) {
-        val pacer = if (hasFreshFrame[pair]) pair else if (hasFreshFrame[pair + 1]) pair + 1 else pair
+        val pacer = if (targetFps >= 60) {
+            activePacerIndex.coerceIn(pair, pair + 1)
+        } else if (hasFreshFrame[pair]) {
+            pair
+        } else if (hasFreshFrame[pair + 1]) {
+            pair + 1
+        } else {
+            pair
+        }
         lastWideWallNs = System.nanoTime()
         val zoomSteady = displayZoom == renderedZoom && lateWideGlideStartNs == 0L
         val curZoom = displayZoom ?: stops[pair]
@@ -886,7 +871,7 @@ class DualZoomPipeline(
         val midCrossfade = smoothTeleMix in 0.01f..0.99f
         val alignPeriod = when {
             !a.aligned || a.needsRefresh -> ALIGN_EVERY_FRAMES_FAST
-            pair < mainIndex && smoothTeleMix >= 0.99f -> ALIGN_EVERY_FRAMES_HIDDEN
+            pair < mainIndex && smoothTeleMix >= 0.99f -> if (targetFps >= 60) ALIGN_EVERY_FRAMES_60 else ALIGN_EVERY_FRAMES_HIDDEN
             targetFps >= 60 -> ALIGN_EVERY_FRAMES_60
             pair >= mainIndex -> ALIGN_EVERY_FRAMES_MAIN
             else -> ALIGN_EVERY_FRAMES_UW
@@ -897,7 +882,7 @@ class DualZoomPipeline(
         if (alignPending && alignClockFrame - alignPendingFrame >= 2L) {
             completeAlignmentAsync()
         }
-        val syncOkForAlign = targetFps < 60 || sensorsSynced || (!a.firstShiftLocked && syncTimeoutsInRow >= 4)
+        val syncOkForAlign = targetFps < 60 || sensorsSynced || unsyncedFramesInRow >= 8
         val allowAlignNow = zoomSteady && !midCrossfade && syncOkForAlign &&
             !settledOnTele && inputs[pacer].frames % alignPeriod == 0L
         if (live && zoomSteady && !midCrossfade && syncOkForAlign && !alignPending &&
@@ -928,6 +913,15 @@ class DualZoomPipeline(
         val now = System.nanoTime()
         val activeTs = if (!isDual) {
             inputs[0].timestamp
+        } else if (targetFps >= 60) {
+            val idx = activePacerIndex.coerceIn(pair, pair + 1)
+            if (hasFreshFrame[idx] && inputs[idx].timestamp > 0L) {
+                inputs[idx].timestamp
+            } else if (hasFreshFrame[pair + 1] && inputs[pair + 1].timestamp > 0L) {
+                inputs[pair + 1].timestamp
+            } else {
+                inputs[pair].timestamp
+            }
         } else if (hasFreshFrame[pair]) {
             inputs[pair].timestamp
         } else {
@@ -982,6 +976,7 @@ class DualZoomPipeline(
                 teleShiftX = 0f
                 teleShiftY = 0f
                 teleMix = 0f
+                effectiveGyroZoom = zoom
             }
             wideTex = inputs[0].upright.texture
             teleTex = wideTex
@@ -990,6 +985,19 @@ class DualZoomPipeline(
         val gyro = gyroStabilizer
         val frameTs = if (!isDual) {
             inputs[0].timestamp
+        } else if (targetFps >= 60) {
+            val wideOk = hasFreshFrame[rPair] && inputs[rPair].timestamp > 0L
+            val teleOk = hasFreshFrame[rPair + 1] && inputs[rPair + 1].timestamp > 0L
+            val m = params.teleMix.coerceIn(0f, 1f)
+            if (m in 0.02f..0.98f && wideOk && teleOk &&
+                abs(inputs[rPair].timestamp - inputs[rPair + 1].timestamp) <= DUAL_SYNC_MAX_SKEW_NS
+            ) {
+                val wTs = inputs[rPair].timestamp
+                val tTs = inputs[rPair + 1].timestamp
+                wTs + ((tTs - wTs) * m).toLong()
+            } else {
+                activeTs
+            }
         } else {
             val wideOk = hasFreshFrame[rPair] && inputs[rPair].timestamp > 0L
             val teleOk = hasFreshFrame[rPair + 1] && inputs[rPair + 1].timestamp > 0L
@@ -1006,7 +1014,7 @@ class DualZoomPipeline(
             }
         }
         val effective1xZoom = zoom * stops[0]
-        val gyroZoom = if (!isDual) effective1xZoom else zoom
+        val gyroZoom = if (!isDual) effective1xZoom else if (targetFps >= 60) params.effectiveGyroZoom else zoom
         if (gyro != null) {
             gyro.sampleHomography(
                 frameTimestampNs = frameTs,
@@ -1190,8 +1198,8 @@ class DualZoomPipeline(
         // Encode FIRST so the recorded MP4 NEVER waits on TextureView / SurfaceFlinger preview swaps.
         if (shouldEncode) {
             val enc = encoder!!
-            val encodeNs = if (!isDual) {
-                outNs
+            val encodeNs = if (!isDual || targetFps >= 60) {
+                if (lastEncodedNs == 0L) outNs else maxOf(outNs, lastEncodedNs + 2_000_000L)
             } else if (lastEncodedNs == 0L || outNs - lastEncodedNs > 2 * encodeIntervalNs) {
                 outNs
             } else {
@@ -1797,6 +1805,7 @@ class DualZoomPipeline(
         var tK = rTeleStop / zoom
         var tShiftX = 0f
         var tShiftY = 0f
+        var compScaleFactor = 1f
 
         if (a.aligned) {
             if (rPair < mainIndex && targetFps >= 60) {
@@ -1877,6 +1886,7 @@ class DualZoomPipeline(
                     if (abs(targetSafeScale - a.smoothSafeScale) < 0.0005f) a.smoothSafeScale = targetSafeScale
                 }
                 val safeScale = a.smoothSafeScale
+                compScaleFactor = safeScale
                 wK *= safeScale
                 tK *= safeScale
             } else if (rPair < mainIndex) {
@@ -1929,6 +1939,7 @@ class DualZoomPipeline(
                     pair0CarryFromZoom = 1f
                     safeScale
                 }
+                compScaleFactor = effScale
                 wK *= effScale
                 tK *= effScale
             } else {
@@ -1948,6 +1959,7 @@ class DualZoomPipeline(
                 val teleEdge = maxOf(1f, scaleFix) * (1f + 2f * maxT)
                 val anchorScale = if (teleEdge > 1f) 1f / (1f + (teleEdge - 1f) * toward) else 1f
                 lastPair1AnchorScale = anchorScale
+                compScaleFactor = anchorScale
                 wK *= anchorScale
                 tK *= anchorScale
                 // Only extreme close-up parallax beyond MAX_ANCHOR_SHIFT blends subtly into Main.
@@ -2015,6 +2027,7 @@ class DualZoomPipeline(
             teleGainG = 1f + (invG - 1f) * teleTint
             teleGainB = 1f + (invB - 1f) * teleTint
             this.teleMix = teleMix
+            effectiveGyroZoom = zoom / compScaleFactor.coerceAtLeast(0.5f)
         }
     }
 
@@ -2032,6 +2045,7 @@ class DualZoomPipeline(
         var teleGainG: Float = 1f,
         var teleGainB: Float = 1f,
         var teleMix: Float = 0f,
+        var effectiveGyroZoom: Float = 1f,
     )
 
     private fun composite(
@@ -2438,10 +2452,8 @@ class DualZoomPipeline(
         const val ALIGN_EVERY_FRAMES_MAIN = 12L
         const val ALIGN_EVERY_FRAMES_UW = 10L
         const val ALIGN_EVERY_FRAMES_HIDDEN = 8L
-        const val ALIGN_EVERY_FRAMES_60 = 8L
-        const val DUAL_SYNC_MAX_SKEW_NS = 9_500_000L
-        const val DUAL_SYNC_MIN_STEP_NS = 9_500_000L
-        const val DUAL_SYNC_WAIT_MS = 6L
+        const val ALIGN_EVERY_FRAMES_60 = 16L
+        const val DUAL_SYNC_MAX_SKEW_NS = 10_500_000L
         const val TELE_MIX_TAU_SEC = 0.068f
         // Silky iPhone-style 60fps optical switchover (~7-8 frames across 0.86..0.96, zero ghosting).
         const val TELE_MIX_TAU_SEC_60 = 0.020f
@@ -2477,7 +2489,7 @@ class DualZoomPipeline(
         const val MAX_ANCHOR_SHIFT = 0.20f
         // Constant UW edge-safety shift budget so Pair 0 safeScale NEVER fluctuates or zooms 1x/0.6x.
         const val FIXED_UW_SHIFT_BUDGET = 0.145f
-        const val FIXED_UW_SHIFT_BUDGET_60 = 0.098f
+        const val FIXED_UW_SHIFT_BUDGET_60 = 0.072f
         const val UW_SHIFT_DEADBAND = 0.005f
         const val MIN_GAIN = 0.6f
         const val MAX_GAIN = 1.6f

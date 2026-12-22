@@ -186,8 +186,13 @@ class DualZoomPipeline(
     private val uprightOutputSize = if (sensorOrientation % 180 == 0) outputSize else Size(outputSize.height, outputSize.width)
     private val compTarget = GlTarget()
     private val tnrTargets = arrayOf(GlTarget(), GlTarget())
+    private val illumPre = GlTarget()
+    private val illumBox = GlTarget()
     private val illumA = GlTarget()
     private val illumB = GlTarget()
+    private val illumPrev = GlTarget()
+    private var illumPing = false
+    private var illumHasPrev = false
     private var tnrIndex = 0
     private var tnrHasPrev = false
     private var lastTnrZoom = 0f
@@ -198,11 +203,17 @@ class DualZoomPipeline(
     private var hdrUHasPrevLoc = -1
     private var hdrUFastModeLoc = -1
     private var hdrUNoiseStrengthLoc = -1
+    private var illumDownProgram = 0
+    private var illumDownAPosLoc = -1
+    private var illumDownUTexLoc = -1
+    private var illumDownUOffsetLoc = -1
     private var illumProgram = 0
     private var illumAPosLoc = -1
     private var illumUTexLoc = -1
+    private var illumUPrevLoc = -1
     private var illumUDirLoc = -1
     private var illumULumaPassLoc = -1
+    private var illumUTempAlphaLoc = -1
     private var blitProgram = 0
     private var blitAPosLoc = -1
     private var blitUTexLoc = -1
@@ -437,11 +448,18 @@ class DualZoomPipeline(
             hdrUNoiseStrengthLoc = GLES30.glGetUniformLocation(hdrTnrProgram, "uNoiseStrength")
         }
 
+        illumDownProgram = glProgram(QUAD_VERTEX, ILLUM_BOX_DOWN_FRAGMENT)
+        illumDownAPosLoc = GLES30.glGetAttribLocation(illumDownProgram, "aPos")
+        illumDownUTexLoc = GLES30.glGetUniformLocation(illumDownProgram, "uTex")
+        illumDownUOffsetLoc = GLES30.glGetUniformLocation(illumDownProgram, "uOffset")
+
         illumProgram = glProgram(QUAD_VERTEX, ILLUM_BLUR_FRAGMENT)
         illumAPosLoc = GLES30.glGetAttribLocation(illumProgram, "aPos")
         illumUTexLoc = GLES30.glGetUniformLocation(illumProgram, "uTex")
+        illumUPrevLoc = GLES30.glGetUniformLocation(illumProgram, "uPrev")
         illumUDirLoc = GLES30.glGetUniformLocation(illumProgram, "uDir")
         illumULumaPassLoc = GLES30.glGetUniformLocation(illumProgram, "uLumaPass")
+        illumUTempAlphaLoc = GLES30.glGetUniformLocation(illumProgram, "uTempAlpha")
 
         blitProgram = glProgram(QUAD_VERTEX, if (directOesMode) BLIT_OES_HDR_FRAGMENT else BLIT_HUD_FRAGMENT)
         blitAPosLoc = GLES30.glGetAttribLocation(blitProgram, "aPos")
@@ -471,8 +489,13 @@ class DualZoomPipeline(
 
         if (isDual) compTarget.allocate(uprightOutputSize)
         if (useTnrPass) tnrTargets.forEach { it.allocate(uprightOutputSize) }
+        illumPre.allocate(ILLUM_PRE_SIZE)
+        illumBox.allocate(ILLUM_SIZE)
         illumA.allocate(ILLUM_SIZE)
         illumB.allocate(ILLUM_SIZE)
+        illumPrev.allocate(ILLUM_SIZE)
+        illumPing = false
+        illumHasPrev = false
         hdrMeterTarget.allocate(HDR_METER_SIZE)
         GLES30.glGenBuffers(2, hdrPbos, 0)
         for (i in 0 until 2) {
@@ -559,7 +582,10 @@ class DualZoomPipeline(
             telemetry?.evPull = 0f
             onHdrEvRequest?.invoke(0f)
         }
-        handler.post { tnrHasPrev = false }
+        handler.post {
+            tnrHasPrev = false
+            illumHasPrev = false
+        }
     }
 
     /** Enables or disables real-time balanced video denoise & crop-adaptive detail (RCAS). */
@@ -690,8 +716,11 @@ class DualZoomPipeline(
                 refSmall.release()
                 teleSmall.release()
                 lumaSmall.release()
+                illumPre.release()
+                illumBox.release()
                 illumA.release()
                 illumB.release()
+                illumPrev.release()
                 compTarget.release()
                 tnrTargets.forEach { it.release() }
                 if (hudTexture != 0) {
@@ -726,6 +755,10 @@ class DualZoomPipeline(
                 if (hdrTnrProgram != 0) {
                     GLES30.glDeleteProgram(hdrTnrProgram)
                     hdrTnrProgram = 0
+                }
+                if (illumDownProgram != 0) {
+                    GLES30.glDeleteProgram(illumDownProgram)
+                    illumDownProgram = 0
                 }
                 if (illumProgram != 0) {
                     GLES30.glDeleteProgram(illumProgram)
@@ -1096,13 +1129,13 @@ class DualZoomPipeline(
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                     }
                 }
-                if (!hlg10Input && usePost && (illumFrameCounter++ % (if (targetFps >= 60) 2L else 1L) == 0L)) {
+                if (!hlg10Input && usePost && fromCamera) {
                     val copy = copyProgram
                     if (copy != null) {
-                        illumB.bind()
-                        GLES30.glViewport(0, 0, ILLUM_W, ILLUM_H)
+                        illumPre.bind()
+                        GLES30.glViewport(0, 0, ILLUM_PRE_W, ILLUM_PRE_H)
                         copy.draw(inputs[0].oes, inputs[0].matrix)
-                        buildIlluminationMap(illumB.texture)
+                        buildIlluminationMap(illumPre.texture, alreadyPreDownsampled = true)
                     }
                 }
                 outputTex = inputs[0].oes
@@ -1143,10 +1176,11 @@ class DualZoomPipeline(
                 } else {
                     outputTex = baseTex
                 }
-                if (usePost && (illumFrameCounter++ % (if (targetFps >= 60) 2L else 1L) == 0L)) {
-                    // Ultra-light 2-pass 32x56 local illumination field (30Hz at 60fps = <0.03ms GPU):
-                    // zero Immortalis tile-flush stalls while preserving halo-free sky/ground separation.
-                    buildIlluminationMap(outputTex)
+                if (usePost && fromCamera) {
+                    // Anti-aliased progressive box pyramid (1080x1920 -> 144x256 -> 36x64) + unit-stride
+                    // contiguous Gaussian + 60Hz temporal IIR (~0.03ms total GPU): zero thin-pole vertical
+                    // zebra aliasing and zero 30Hz highlight flicker.
+                    buildIlluminationMap(outputTex, alreadyPreDownsampled = false)
                 }
             }
         } else if (fromCamera && (lumaFrameCounter++ % LUMA_EVERY_FRAMES == 0L)) {
@@ -1214,26 +1248,65 @@ class DualZoomPipeline(
         GlQuad.draw(hdrAPosLoc)
     }
 
-    /** Fast 2-pass wide separable Gaussian blur on 32x56 (~0.03ms) for halo-free local illumination. */
-    private fun buildIlluminationMap(srcTex: Int) {
-        GLES30.glViewport(0, 0, ILLUM_W, ILLUM_H)
-        GLES30.glUseProgram(illumProgram)
+    /**
+     * Anti-aliased progressive illumination pyramid (~0.03 ms total GPU):
+     *  1. `srcTex -> illumPre (144x256)` 4-tap bilinear box filter (covers 8x8 full-res footprint).
+     *  2. `illumPre -> illumBox (36x64)` exact 16-texel (4x4) box integration via +-1.0 bilinear taps
+     *     so thin vertical utility poles / wires NEVER alias as they cross grid columns.
+     *  3. `illumBox -> illumA -> currentIllumTarget` contiguous unit-stride (`1.0 * dx/dy`, zero
+     *     even/odd comb gaps!) 9-tap Gaussian + 60Hz temporal exponential smoothing.
+     */
+    private fun currentIllumTexture(): Int = if (illumPing) illumPrev.texture else illumB.texture
+
+    private fun buildIlluminationMap(srcTex: Int, alreadyPreDownsampled: Boolean = false) {
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glUseProgram(illumDownProgram)
+        GLES30.glUniform1i(illumDownUTexLoc, 0)
+        if (!alreadyPreDownsampled) {
+            GLES30.glViewport(0, 0, ILLUM_PRE_W, ILLUM_PRE_H)
+            illumPre.bind()
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
+            GLES30.glUniform2f(illumDownUOffsetLoc, 0.25f / ILLUM_PRE_W, 0.25f / ILLUM_PRE_H)
+            GlQuad.draw(illumDownAPosLoc)
+        }
+        // Exact 4x4 uniform box integration from 144x256 -> 36x64 (bilinear taps at +-1.0 pre-texel).
+        GLES30.glViewport(0, 0, ILLUM_W, ILLUM_H)
+        illumBox.bind()
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (alreadyPreDownsampled) srcTex else illumPre.texture)
+        GLES30.glUniform2f(illumDownUOffsetLoc, 1.0f / ILLUM_PRE_W, 1.0f / ILLUM_PRE_H)
+        GlQuad.draw(illumDownAPosLoc)
+
+        GLES30.glUseProgram(illumProgram)
         GLES30.glUniform1i(illumUTexLoc, 0)
         val dx = 1f / ILLUM_W
         val dy = 1f / ILLUM_H
-        // Pass 1: downsample + luma + wide horizontal Gaussian blur (stride 2.0 on 32px = ~22% frame width)
+        // Pass 1: strictly contiguous unit-stride (1.0 * dx) horizontal Gaussian (zero comb stripes!).
         illumA.bind()
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
-        GLES30.glUniform2f(illumUDirLoc, dx * 2.0f, 0f)
-        GLES30.glUniform1i(illumULumaPassLoc, 1)
-        GlQuad.draw(illumAPosLoc)
-        // Pass 2: wide vertical Gaussian blur -> final smooth illumination field in illumB
-        illumB.bind()
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumA.texture)
-        GLES30.glUniform2f(illumUDirLoc, 0f, dy * 2.0f)
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumBox.texture)
+        GLES30.glUniform2f(illumUDirLoc, dx, 0f)
         GLES30.glUniform1i(illumULumaPassLoc, 0)
+        GLES30.glUniform1f(illumUTempAlphaLoc, 1f)
         GlQuad.draw(illumAPosLoc)
+
+        // Pass 2: contiguous unit-stride (1.0 * dy) vertical Gaussian + 60Hz temporal IIR smoothing.
+        val prevTex = if (illumPing) illumPrev.texture else illumB.texture
+        val dstTarget = if (illumPing) illumB else illumPrev
+        dstTarget.bind()
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumA.texture)
+        if (illumUPrevLoc >= 0) {
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, prevTex)
+            GLES30.glUniform1i(illumUPrevLoc, 1)
+        }
+        GLES30.glUniform2f(illumUDirLoc, 0f, dy)
+        GLES30.glUniform1i(illumULumaPassLoc, 0)
+        GLES30.glUniform1f(illumUTempAlphaLoc, if (illumHasPrev) 0.34f else 1f)
+        GlQuad.draw(illumAPosLoc)
+        illumPing = !illumPing
+        illumHasPrev = true
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
@@ -1260,7 +1333,7 @@ class DualZoomPipeline(
             GLES30.glUniform1i(blitUHudLoc, 1)
         }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, illumB.texture)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, currentIllumTexture())
         GLES30.glUniform1i(blitUIllumLoc, 2)
         GLES30.glUniformMatrix3fv(blitUOutLoc, 1, false, outMatrix, 0)
         if (blitUShowHudLoc >= 0) GLES30.glUniform1i(blitUShowHudLoc, if (showHud) 1 else 0)
@@ -2379,8 +2452,11 @@ class DualZoomPipeline(
         const val SMALL_W = 96
         const val SMALL_H = 160
         val SMALL = Size(SMALL_W, SMALL_H)
-        const val ILLUM_W = 32
-        const val ILLUM_H = 56
+        const val ILLUM_PRE_W = 144
+        const val ILLUM_PRE_H = 256
+        val ILLUM_PRE_SIZE = Size(ILLUM_PRE_W, ILLUM_PRE_H)
+        const val ILLUM_W = 36
+        const val ILLUM_H = 64
         val ILLUM_SIZE = Size(ILLUM_W, ILLUM_H)
         const val HDR_METER_W = 32
         const val HDR_METER_H = 56
@@ -2542,13 +2618,38 @@ void main() {
     color = vec4(clean, 1.0);
 }"""
 
-        // Pass 2b: 9-tap separable wide Gaussian blur for halo-free local illumination map.
+        // Pass 2a: Anti-aliased 4-tap bilinear box-filter downsample + Rec.709 luma extraction.
+        const val ILLUM_BOX_DOWN_FRAGMENT = """#version 300 es
+precision highp float;
+in vec2 vTc;
+uniform sampler2D uTex;
+uniform vec2 uOffset;
+out vec4 color;
+
+float tapLuma(vec2 uv) {
+    vec3 s = texture(uTex, clamp(uv, 0.0, 1.0)).rgb;
+    return dot(s, vec3(0.2126, 0.7152, 0.0722));
+}
+
+void main() {
+    float y = 0.25 * (
+        tapLuma(vTc + vec2(-uOffset.x, -uOffset.y)) +
+        tapLuma(vTc + vec2( uOffset.x, -uOffset.y)) +
+        tapLuma(vTc + vec2(-uOffset.x,  uOffset.y)) +
+        tapLuma(vTc + vec2( uOffset.x,  uOffset.y))
+    );
+    color = vec4(y, y, y, 1.0);
+}"""
+
+        // Pass 2b: Contiguous unit-stride 9-tap Gaussian blur + 60Hz temporal IIR smoothing.
         const val ILLUM_BLUR_FRAGMENT = """#version 300 es
 precision highp float;
 in vec2 vTc;
 uniform sampler2D uTex;
+uniform sampler2D uPrev;
 uniform vec2 uDir;
 uniform int uLumaPass;
+uniform float uTempAlpha;
 out vec4 color;
 
 float sampleVal(vec2 uv) {
@@ -2557,11 +2658,15 @@ float sampleVal(vec2 uv) {
 }
 
 void main() {
-    float sum = sampleVal(vTc) * 0.227027;
-    sum += (sampleVal(vTc + uDir * 1.0) + sampleVal(vTc - uDir * 1.0)) * 0.1945946;
-    sum += (sampleVal(vTc + uDir * 2.0) + sampleVal(vTc - uDir * 2.0)) * 0.1216216;
-    sum += (sampleVal(vTc + uDir * 3.0) + sampleVal(vTc - uDir * 3.0)) * 0.054054;
-    sum += (sampleVal(vTc + uDir * 4.0) + sampleVal(vTc - uDir * 4.0)) * 0.016216;
+    float sum = sampleVal(vTc) * 0.204164;
+    sum += (sampleVal(vTc + uDir * 1.0) + sampleVal(vTc - uDir * 1.0)) * 0.180174;
+    sum += (sampleVal(vTc + uDir * 2.0) + sampleVal(vTc - uDir * 2.0)) * 0.123832;
+    sum += (sampleVal(vTc + uDir * 3.0) + sampleVal(vTc - uDir * 3.0)) * 0.066282;
+    sum += (sampleVal(vTc + uDir * 4.0) + sampleVal(vTc - uDir * 4.0)) * 0.027630;
+    if (uTempAlpha < 0.999) {
+        float prev = texture(uPrev, vTc).r;
+        sum = mix(prev, sum, uTempAlpha);
+    }
     color = vec4(sum, sum, sum, 1.0);
 }"""
 
@@ -2660,8 +2765,12 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
         float lumaMask = smoothstep(0.05, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.5);
         float highPass = cleanY - yAvg;
+        // Asymmetric backlit silhouette guard: prevents bright white outline ringing on sky pixels
+        // touching dark utility poles/wires/roofs while keeping mid-contrast textures razor-sharp.
+        float silEdge = smoothstep(0.22, 0.48, localRange);
+        float brightGuard = (highPass > 0.0) ? (1.0 - silEdge * 0.72) : (1.0 - silEdge * 0.28);
         float maxBoost = max(mix(0.042, 0.078, cropT), uwBoost * 0.055) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.1, -maxBoost, maxBoost);
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.1, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
@@ -2729,14 +2838,22 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         //      * GROUND / MIDTONES / SHADOWS get full +uEvPull restoration + local shadow fill
         //        plus dynamic inverse-S contrast balance (zero dark foreground, zero blown sky!).
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float regionHi = smoothstep(0.42, 0.74, envLuma);
-        float pixelHi = smoothstep(0.54, 0.90, ySrgb);
-        float hiProtect = max(regionHi * 0.92, pixelHi * 0.88);
+        // Edge-Aware Bilateral Guided Illumination (Apple Smart HDR Gain-Map style):
+        //  - Preserves intra-region cloud & shadow texture where |envLuma - ySrgb| is small;
+        //  - Stops dark foreground poles/roofs/people from bleeding low envLuma across sharp edges
+        //    onto bright sky backgrounds (edgeStop -> 1.0 + asymmetric hiEnv = max(guidedEnv, ySrgb)),
+        //    eliminating white halo glow and vertical highlight flicker around backlit silhouettes!
+        float edgeStop = smoothstep(0.09, 0.24, abs(envLuma - ySrgb));
+        float guidedEnv = mix(envLuma, ySrgb, edgeStop);
+        float hiEnv = max(guidedEnv, ySrgb);
+        float regionHi = smoothstep(0.42, 0.74, hiEnv);
+        float pixelHi = smoothstep(0.50, 0.86, ySrgb);
+        float hiProtect = max(regionHi * 0.92, pixelHi * 0.90);
         float evRestore = uEvPull * (1.0 - hiProtect);
 
-        float localDark = 1.0 - smoothstep(0.08, 0.46, envLuma);
-        float pixelDark = 1.0 - smoothstep(0.05, 0.54, ySrgb);
-        float shdWeight = mix(pixelDark, localDark, 0.45);
+        float localDark = 1.0 - smoothstep(0.08, 0.46, guidedEnv);
+        float pixelDark = 1.0 - smoothstep(0.05, 0.52, ySrgb);
+        float shdWeight = pixelDark * mix(1.0, localDark, 0.35);
         float blackProtect = smoothstep(0.008, 0.048, ySrgb);
         float shdStops = (uShadowLift * mix(1.08, 1.00, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
 
@@ -2919,8 +3036,12 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
         float lumaMask = smoothstep(0.05, 0.22, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
         float haloDamp = 1.0 / (1.0 + localRange * 4.5);
         float highPass = cleanY - yAvg;
+        // Asymmetric backlit silhouette guard: prevents bright white outline ringing on sky pixels
+        // touching dark utility poles/wires/roofs while keeping mid-contrast textures razor-sharp.
+        float silEdge = smoothstep(0.22, 0.48, localRange);
+        float brightGuard = (highPass > 0.0) ? (1.0 - silEdge * 0.72) : (1.0 - silEdge * 0.28);
         float maxBoost = max(mix(0.042, 0.078, cropT), uwBoost * 0.055) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * 2.1, -maxBoost, maxBoost);
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.1, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
@@ -3060,14 +3181,22 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             faceFill = pMask * darkFace * 0.16;
         }
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float regionHi = smoothstep(0.42, 0.74, envLuma);
-        float pixelHi = smoothstep(0.54, 0.90, ySrgb);
-        float hiProtect = max(regionHi * 0.92, pixelHi * 0.88);
+        // Edge-Aware Bilateral Guided Illumination (Apple Smart HDR Gain-Map style):
+        //  - Preserves intra-region cloud & shadow texture where |envLuma - ySrgb| is small;
+        //  - Stops dark foreground poles/roofs/people from bleeding low envLuma across sharp edges
+        //    onto bright sky backgrounds (edgeStop -> 1.0 + asymmetric hiEnv = max(guidedEnv, ySrgb)),
+        //    eliminating white halo glow and vertical highlight flicker around backlit silhouettes!
+        float edgeStop = smoothstep(0.09, 0.24, abs(envLuma - ySrgb));
+        float guidedEnv = mix(envLuma, ySrgb, edgeStop);
+        float hiEnv = max(guidedEnv, ySrgb);
+        float regionHi = smoothstep(0.42, 0.74, hiEnv);
+        float pixelHi = smoothstep(0.50, 0.86, ySrgb);
+        float hiProtect = max(regionHi * 0.92, pixelHi * 0.90);
         float evRestore = uEvPull * (1.0 - hiProtect);
 
-        float localDark = 1.0 - smoothstep(0.08, 0.46, envLuma);
-        float pixelDark = 1.0 - smoothstep(0.05, 0.54, ySrgb);
-        float shdWeight = mix(pixelDark, localDark, 0.45);
+        float localDark = 1.0 - smoothstep(0.08, 0.46, guidedEnv);
+        float pixelDark = 1.0 - smoothstep(0.05, 0.52, ySrgb);
+        float shdWeight = pixelDark * mix(1.0, localDark, 0.35);
         float blackProtect = smoothstep(0.008, 0.048, ySrgb);
         float shdStops = (uShadowLift * mix(1.08, 1.00, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
 

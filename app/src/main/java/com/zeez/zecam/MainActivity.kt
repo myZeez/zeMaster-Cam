@@ -121,6 +121,7 @@ class MainActivity : AppCompatActivity() {
     // The HAL refused the dual-lens session this run; retry once after a brief HAL rest first.
     private var dualRefused = false
     private var dualRetried = false
+    private var dual2kRefused = false
     // Dual-lens video: each back lens's zoom and physical camera (widest first), the pair of
     // neighbours streaming (index of its wider lens), and what waits for a pair change.
     private var dualStops: List<Pair<Float, String>> = emptyList()
@@ -1327,7 +1328,8 @@ class MainActivity : AppCompatActivity() {
             if (video && !currentLens.front && (dualCapable || can60Hdr)) View.VISIBLE else View.GONE
         val isDual60 = dualCapable && !horizonLockEnabled && !dualRefused &&
             camera.ultraWide60FpsSupported && !camera.hfpsRefused
-        val is2k60 = !isDual60 && camera.effectiveHighFpsMaxWidth() >= 2560 && !camera.hfpsRefused
+        val canDual2k60 = isDual60 && !dual2kRefused && camera.effectiveHighFpsMaxWidth() >= 2560
+        val is2k60 = (canDual2k60 || !isDual60) && camera.effectiveHighFpsMaxWidth() >= 2560 && !camera.hfpsRefused
         binding.fpsToggle.setText(
             when (preferredDualPair) {
                 VIDEO_MODE_MAIN_60 -> when {
@@ -1432,6 +1434,7 @@ class MainActivity : AppCompatActivity() {
                 val reqFps = if (want60 || wantMainDefault60) CameraController.HIGH_VIDEO_FPS else CameraController.DEFAULT_VIDEO_FPS
                 val willUseGpuVideo = mode == Mode.VIDEO && !currentLens.front && profile.gpuVideoPipeline &&
                     (wantSingleMain || wantDual60 || wantBlend30 || (dualCapable && DUAL_ZOOM_ENABLED && !dualRefused))
+                val wantDual2k60 = wantDual60 && !dual2kRefused && camera.effectiveHighFpsMaxWidth() >= 2560
                 // Bypass HAL EIS whenever our GPU video pipeline + gyroscope is available so our
                 // critically-damped 3D Quaternion + Per-Scanline Homography GyroStabilizer runs with
                 // OIS=OFF (1:1 IMU sync). Budget universal phones without a gyro keep native HW EIS/OIS.
@@ -1444,7 +1447,7 @@ class MainActivity : AppCompatActivity() {
                     allowVendorVideo = !want60,
                     preferPreviewEis = !willUseGpuVideo && mode == Mode.VIDEO && !dualCapable,
                     disableHwEis = willUseGpuVideo && gyroStabilizer.isAvailable,
-                    maxVideoWidthOverride = if (wantDual60) CameraController.VIDEO_MAX_WIDTH else null,
+                    maxVideoWidthOverride = if (wantDual60 && !wantDual2k60) CameraController.VIDEO_MAX_WIDTH else null,
                 )
                 updateModeUi()
                 controlsPanel.bind(camera.capabilities)
@@ -1598,6 +1601,13 @@ class MainActivity : AppCompatActivity() {
                         } else {
                             emptyList()
                         }
+                        val dualStreamSizes = if (wantDual2k60 && info.videoSize.width > CameraController.VIDEO_MAX_WIDTH) {
+                            stops.map { (_, physId) ->
+                                camera.maxVideoSizeForPhysical(physId, info.videoFps, info.videoSize.width)
+                            }
+                        } else {
+                            emptyList()
+                        }
                         val zoomer = DualZoomPipeline(
                             info.videoSize,
                             info.videoSize,
@@ -1611,6 +1621,7 @@ class MainActivity : AppCompatActivity() {
                             onHdrEvRequest = camera::setHdrAutoEvStops,
                             pairScalePriors = scalePriors60,
                             pairBaselinesM = baselines60,
+                            streamSizes = dualStreamSizes,
                         )
                         framePipeline = zoomer
                         // Set OIS=OFF before starting dual session so 400 Hz 3D Quaternion EIS sees 1:1 motion.
@@ -1758,6 +1769,17 @@ class MainActivity : AppCompatActivity() {
                     camera.hwVideoHdrRefused = true
                     Log.w(TAG, "Hardware VHDR/AINR session refused, retrying with GPU HDR+TNR")
                     restartCamera()
+                    return@launch
+                }
+                // If 2K60 dual physical streams are refused by a vendor HAL, step down cleanly to
+                // 1080p60 dual physical streams before ever disabling dual-lens switching!
+                if (framePipeline is DualZoomPipeline && dualStops.isNotEmpty() && !horizonLockEnabled &&
+                    camera.info.videoFps >= CameraController.HIGH_VIDEO_FPS &&
+                    camera.info.videoSize.width > CameraController.VIDEO_MAX_WIDTH && !dual2kRefused
+                ) {
+                    dual2kRefused = true
+                    Log.w(TAG, "Dual-lens 2K60 refused by HAL, falling back cleanly to 1080p60 dual-lens")
+                    restartCamera(RECOVERY_DELAY_MS)
                     return@launch
                 }
                 // If dual physical streams (30p or 60p) are refused by a vendor HAL:

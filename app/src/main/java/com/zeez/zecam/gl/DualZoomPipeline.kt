@@ -69,6 +69,7 @@ class DualZoomPipeline(
     private val onHdrEvRequest: ((Float) -> Unit)? = null,
     private val pairScalePriors: List<Float> = emptyList(),
     private val pairBaselinesM: List<Float> = emptyList(),
+    streamSizes: List<Size> = emptyList(),
 ) : FramePipeline {
     private val isDual = stops.size >= 2
     private val adpf = AdpfHintController(appContext, targetFps, cameraTid)
@@ -126,7 +127,9 @@ class DualZoomPipeline(
 
     private lateinit var egl: EglCore
     private lateinit var choreographer: Choreographer
-    private val inputs = stops.map { CameraInput(streamSize, sensorOrientation) }
+    private val inputs = stops.mapIndexed { i, _ ->
+        CameraInput(streamSizes.getOrElse(i) { streamSize }, sensorOrientation)
+    }
 
     /** Where the camera sends lens [index]'s frames. */
     fun surface(index: Int): Surface = inputs[index].surface
@@ -1163,7 +1166,7 @@ class DualZoomPipeline(
                         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
                     }
                 }
-                if (!hlg10Input && usePost && fromCamera) {
+                if (!hlg10Input && usePost && fromCamera && targetFps < 60) {
                     val copy = copyProgram
                     if (copy != null) {
                         illumPre.bind()
@@ -1216,10 +1219,7 @@ class DualZoomPipeline(
                 } else {
                     outputTex = baseTex
                 }
-                if (usePost && fromCamera) {
-                    // Anti-aliased progressive box pyramid (1080x1920 -> 144x256 -> 36x64) + unit-stride
-                    // contiguous Gaussian + 60Hz temporal IIR (~0.03ms total GPU): zero thin-pole vertical
-                    // zebra aliasing and zero 30Hz highlight flicker.
+                if (usePost && fromCamera && targetFps < 60) {
                     buildIlluminationMap(outputTex, alreadyPreDownsampled = false)
                 }
             }
@@ -2079,20 +2079,22 @@ class DualZoomPipeline(
         val outWideGainB: Float
         val teleTint: Float
         if (rPair < mainIndex) {
-            val gLuma = (0.2126f * gR + 0.7152f * gG + 0.0722f * gB).coerceIn(0.65f, 1.50f)
-            val wbR = (gR / gLuma).coerceIn(0.86f, 1.16f)
-            val wbG = (gG / gLuma).coerceIn(0.86f, 1.16f)
-            val wbB = (gB / gLuma).coerceIn(0.86f, 1.16f)
-            // Baseline 70% chromaticity-only WB match at 0.60x (zero exposure blow-out).
-            val baseR = 1f + (wbR - 1f) * 0.70f
-            val baseG = 1f + (wbG - 1f) * 0.70f
-            val baseB = 1f + (wbB - 1f) * 0.70f
-            // Blend to full brightness+WB match as zoom enters the 0.64x..0.78x switch approach.
+            // Continuous 100% white-balance match + 60% luminance match even while settled at 0.60x
+            // (protected by softGain highlight roll-off above 0.90 so skies never clip), gliding
+            // seamlessly to 100% full RGB + exposure match across 0.64x..0.96x for zero switch shift!
+            val gLuma = (0.2126f * gR + 0.7152f * gG + 0.0722f * gB).coerceIn(0.65f, 1.55f)
+            val wbR = (gR / gLuma).coerceIn(0.82f, 1.22f)
+            val wbG = (gG / gLuma).coerceIn(0.82f, 1.22f)
+            val wbB = (gB / gLuma).coerceIn(0.82f, 1.22f)
+            val baseLuma = 1f + (gLuma.coerceIn(0.76f, 1.38f) - 1f) * 0.60f
+            val baseR = wbR * baseLuma
+            val baseG = wbG * baseLuma
+            val baseB = wbB * baseLuma
             val lumaBlend = maxOf(toward, teleMix)
             outWideGainR = baseR + (gR - baseR) * lumaBlend
             outWideGainG = baseG + (gG - baseG) * lumaBlend
             outWideGainB = baseB + (gB - baseB) * lumaBlend
-            teleTint = (1f - teleMix) * 0.22f
+            teleTint = (1f - teleMix) * 0.16f
         } else {
             val wideTint = toward * (0.55f + 0.45f * teleMix)
             outWideGainR = 1f + (gR - 1f) * wideTint
@@ -2354,15 +2356,22 @@ class DualZoomPipeline(
                 } else {
                     MAX_SHIFT
                 }
+                // Always compute live RGB color & brightness ratio between the overlapping center
+                // FOVs of UW and Main (even on low-texture sky/wall scenes where phaseCorrelate
+                // shift response is low) so 0.6x and 1.0x NEVER drift apart in color or exposure.
+                val hasValidMeans = wideMeans[0] > 6f && wideMeans[1] > 6f && wideMeans[2] > 6f &&
+                    means[0] > 6f && means[1] > 6f && means[2] > 6f
+                val rawG0 = if (hasValidMeans) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
+                val rawG1 = if (hasValidMeans) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
+                val rawG2 = if (hasValidMeans) (means[2] / wideMeans[2]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
+                val gMean = ((rawG0 + rawG1 + rawG2) / 3f).coerceIn(0.70f, 1.48f)
+                val g0 = rawG0.coerceIn(gMean * 0.82f, gMean * 1.18f)
+                val g1 = rawG1.coerceIn(gMean * 0.82f, gMean * 1.18f)
+                val g2 = rawG2.coerceIn(gMean * 0.82f, gMean * 1.18f)
+
                 val minRespReq = if (is60Uw) MIN_RESPONSE_60 else MIN_RESPONSE
-                if (bestResp >= minRespReq && abs(dx) <= maxAllowedX && abs(dy) <= maxAllowedY) {
-                    val rawG0 = if (wideMeans[0] > 4f) (means[0] / wideMeans[0]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
-                    val rawG1 = if (wideMeans[1] > 4f) (means[1] / wideMeans[1]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
-                    val rawG2 = if (wideMeans[2] > 4f) (means[2] / wideMeans[2]).coerceIn(MIN_GAIN, MAX_GAIN) else 1f
-                    val gMean = ((rawG0 + rawG1 + rawG2) / 3f).coerceIn(0.78f, 1.28f)
-                    val g0 = rawG0.coerceIn(gMean * 0.85f, gMean * 1.15f)
-                    val g1 = rawG1.coerceIn(gMean * 0.85f, gMean * 1.15f)
-                    val g2 = rawG2.coerceIn(gMean * 0.85f, gMean * 1.15f)
+                val shiftValid = bestResp >= minRespReq && abs(dx) <= maxAllowedX && abs(dy) <= maxAllowedY
+                if (shiftValid) {
                     handler.post {
                         val a = alignments[alignPair]
                         val first = !a.aligned || !a.firstShiftLocked
@@ -2453,6 +2462,16 @@ class DualZoomPipeline(
                         }
                         a.aligned = true
                         a.needsRefresh = scaleJustChanged || (alignPair < mainIndex && !a.scaleCalibrated && !a.hasFactoryScale)
+                    }
+                } else if (hasValidMeans && alignPair < mainIndex) {
+                    // Low-texture scene (e.g. sky/wall): keep shift locked, but still track live
+                    // RGB color & brightness match so 0.6x <-> 1.0x always matches seamlessly.
+                    handler.post {
+                        val a = alignments[alignPair]
+                        val k = 0.35f
+                        a.gain[0] += (g0 - a.gain[0]) * k
+                        a.gain[1] += (g1 - a.gain[1]) * k
+                        a.gain[2] += (g2 - a.gain[2]) * k
                     }
                 }
             } finally {
@@ -2863,20 +2882,20 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float cropT = clamp((uDigitalCrop - 1.04) / 1.9, 0.0, 1.0);
-        float eisBoost = (uEisScale < 0.999) ? 0.28 : 0.18;
-        float baseDetail = max(mix(eisBoost, 0.54, cropT), uwBoost * 0.38);
-        float detailAmt = baseDetail * (1.0 - isoNorm * 0.32) * (1.0 - skinW * 0.65) * uToneB.y;
-        float edgeMask = smoothstep(nf * 0.90, nf * 3.0, localRange);
+        float cropT = clamp((uDigitalCrop - 1.04) / 1.8, 0.0, 1.0);
+        float eisBoost = (uEisScale < 0.999) ? 0.34 : 0.22;
+        float baseDetail = max(mix(eisBoost, 0.62, cropT), uwBoost * 0.42);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.30) * (1.0 - skinW * 0.65) * uToneB.y;
+        float edgeMask = smoothstep(nf * 0.85, nf * 2.8, localRange);
         float lumaMask = smoothstep(0.05, 0.20, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
-        float haloDamp = 1.0 / (1.0 + localRange * 4.5);
+        float haloDamp = 1.0 / (1.0 + localRange * 3.6);
         float highPass = cleanY - yAvg;
         // Asymmetric backlit silhouette guard: prevents bright white outline ringing on sky pixels
         // touching dark utility poles/wires/roofs while keeping mid-contrast textures razor-sharp.
-        float silEdge = smoothstep(0.22, 0.48, localRange);
+        float silEdge = smoothstep(0.24, 0.50, localRange);
         float brightGuard = (highPass > 0.0) ? (1.0 - silEdge * 0.72) : (1.0 - silEdge * 0.28);
-        float maxBoost = max(mix(0.050, 0.085, cropT), uwBoost * 0.058) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.15, -maxBoost, maxBoost);
+        float maxBoost = max(mix(0.062, 0.098, cropT), uwBoost * 0.068) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.25, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
@@ -2935,31 +2954,16 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             float darkFace = 1.0 - smoothstep(0.18, 0.48, ySrgb);
             faceFill = pMask * darkFace * 0.16;
         }
-        // Local Illumination-Guided Dual-Domain Smart HDR (Apple Smart HDR / Local Retinex style):
-        //  - Hardware ETTR pulls sensor exposure down (-0.5..-1.5 EV) so bright skies & clouds are
-        //    captured cleanly without 255 clipping;
-        //  - Wide halo-free `envLuma` (from 64x112 uIllum) separates sky regions (high envLuma)
-        //    from foreground buildings/trees/shadows (low-to-mid envLuma):
-        //      * SKY keeps its rich unclipped -EV exposure + crisp cloud micro-contrast;
-        //      * GROUND / MIDTONES / SHADOWS get full +uEvPull restoration + local shadow fill
-        //        plus dynamic inverse-S contrast balance (zero dark foreground, zero blown sky!).
+        // Purely monotonic per-pixel Dual-Domain Smart HDR (zero spatial blur bleed!):
+        // Eliminates both the dark shadow ring around bright white clouds against blue sky AND
+        // white backlit edge halos around dark silhouettes, while keeping unclipped cloud detail
+        // and open bright foreground shadows.
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        // Edge-Aware Bilateral Guided Illumination (Apple Smart HDR Gain-Map style):
-        //  - Preserves intra-region cloud & shadow texture where |envLuma - ySrgb| is small;
-        //  - Stops dark foreground poles/roofs/people from bleeding low envLuma across sharp edges
-        //    onto bright sky backgrounds (edgeStop -> 1.0 + asymmetric hiEnv = max(guidedEnv, ySrgb)),
-        //    eliminating white halo glow and vertical highlight flicker around backlit silhouettes!
-        float edgeStop = smoothstep(0.09, 0.24, abs(envLuma - ySrgb));
-        float guidedEnv = mix(envLuma, ySrgb, edgeStop);
-        float hiEnv = max(guidedEnv, ySrgb);
-        float regionHi = smoothstep(0.42, 0.74, hiEnv);
-        float pixelHi = smoothstep(0.50, 0.86, ySrgb);
-        float hiProtect = max(regionHi * 0.92, pixelHi * 0.90);
+        float pixelHi = smoothstep(0.46, 0.84, ySrgb);
+        float hiProtect = pixelHi * 0.92;
         float evRestore = uEvPull * (1.0 - hiProtect);
 
-        float localDark = 1.0 - smoothstep(0.08, 0.46, guidedEnv);
-        float pixelDark = 1.0 - smoothstep(0.05, 0.52, ySrgb);
-        float shdWeight = pixelDark * mix(1.0, localDark, 0.35);
+        float shdWeight = 1.0 - smoothstep(0.05, 0.50, ySrgb);
         float blackProtect = smoothstep(0.008, 0.048, ySrgb);
         float shdStops = (uShadowLift * mix(1.08, 1.00, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
 
@@ -2979,10 +2983,10 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
         }
         float yMidSrgb = (yHdr > 0.0001) ? pow(clamp(yHdr, 0.0001, 1.0), 0.45454545) : 0.0;
         // Relax MediaTek ISP's steep dark-end contrast dynamically as uEvPull deepens, ONLY in the
-        // foreground (1 - regionHi*0.75) so shadows stay natural & open while sky clouds stay crisp!
-        float ettrRelaxBoost = clamp(uEvPull * 0.085, 0.0, 0.12) * (1.0 - regionHi * 0.75);
-        float hdrRelax = clamp(mix(0.085, 0.045, uwBoost) + ettrRelaxBoost - uToneA.z * 0.24, -0.24, 0.38);
-        float hdrToe = clamp(mix(0.035, 0.012, uwBoost) + clamp(uEvPull * 0.025, 0.0, 0.035) * (1.0 - regionHi) + uToneA.y * 0.06, -0.05, 0.16);
+        // foreground (1 - pixelHi*0.75) so shadows stay natural & open while sky clouds stay crisp!
+        float ettrRelaxBoost = clamp(uEvPull * 0.085, 0.0, 0.12) * (1.0 - pixelHi * 0.75);
+        float hdrRelax = clamp(0.075 + ettrRelaxBoost - uToneA.z * 0.24, -0.24, 0.38);
+        float hdrToe = clamp(0.028 + clamp(uEvPull * 0.025, 0.0, 0.035) * (1.0 - pixelHi) + uToneA.y * 0.06, -0.05, 0.16);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
@@ -3003,7 +3007,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
     float sat = (mx - mn) / max(mx, 0.001);
     float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.28);
     float uwBoostC = clamp(uToneB.z, 0.0, 1.0);
-    float uwVibrance = uwBoostC * (0.07 + (1.0 - sat) * 0.11);
+    float uwVibrance = uwBoostC * (0.025 + (1.0 - sat) * 0.04);
     float satGain = clamp((1.0 + uwVibrance + uToneA.w * 0.30) * neonGuard, 0.40, 1.38);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));
@@ -3134,20 +3138,20 @@ vec3 balancedVideoEnhance(vec3 c, vec3 n, vec3 s, vec3 e, vec3 w, bool runDetail
     if (runDetail && uToneB.y > 0.01) {
         float skinW = skinToneWeight(c);
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        float cropT = clamp((uDigitalCrop - 1.04) / 1.9, 0.0, 1.0);
-        float eisBoost = (uEisScale < 0.999) ? 0.28 : 0.18;
-        float baseDetail = max(mix(eisBoost, 0.54, cropT), uwBoost * 0.38);
-        float detailAmt = baseDetail * (1.0 - isoNorm * 0.32) * (1.0 - skinW * 0.65) * uToneB.y;
-        float edgeMask = smoothstep(nf * 0.90, nf * 3.0, localRange);
+        float cropT = clamp((uDigitalCrop - 1.04) / 1.8, 0.0, 1.0);
+        float eisBoost = (uEisScale < 0.999) ? 0.34 : 0.22;
+        float baseDetail = max(mix(eisBoost, 0.62, cropT), uwBoost * 0.42);
+        float detailAmt = baseDetail * (1.0 - isoNorm * 0.30) * (1.0 - skinW * 0.65) * uToneB.y;
+        float edgeMask = smoothstep(nf * 0.85, nf * 2.8, localRange);
         float lumaMask = smoothstep(0.05, 0.20, cleanY) * (1.0 - smoothstep(0.88, 0.99, cleanY));
-        float haloDamp = 1.0 / (1.0 + localRange * 4.5);
+        float haloDamp = 1.0 / (1.0 + localRange * 3.6);
         float highPass = cleanY - yAvg;
         // Asymmetric backlit silhouette guard: prevents bright white outline ringing on sky pixels
         // touching dark utility poles/wires/roofs while keeping mid-contrast textures razor-sharp.
-        float silEdge = smoothstep(0.22, 0.48, localRange);
+        float silEdge = smoothstep(0.24, 0.50, localRange);
         float brightGuard = (highPass > 0.0) ? (1.0 - silEdge * 0.72) : (1.0 - silEdge * 0.28);
-        float maxBoost = max(mix(0.050, 0.085, cropT), uwBoost * 0.058) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
-        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.15, -maxBoost, maxBoost);
+        float maxBoost = max(mix(0.062, 0.098, cropT), uwBoost * 0.068) * mix(0.5, 1.5, clamp(uToneB.y * 0.5, 0.0, 1.0));
+        deltaY = clamp(highPass * detailAmt * edgeMask * lumaMask * haloDamp * brightGuard * 2.25, -maxBoost, maxBoost);
     }
 
     float outY = clamp(cleanY + deltaY, 0.0, 1.0);
@@ -3287,22 +3291,12 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             faceFill = pMask * darkFace * 0.16;
         }
         float uwBoost = clamp(uToneB.z, 0.0, 1.0);
-        // Edge-Aware Bilateral Guided Illumination (Apple Smart HDR Gain-Map style):
-        //  - Preserves intra-region cloud & shadow texture where |envLuma - ySrgb| is small;
-        //  - Stops dark foreground poles/roofs/people from bleeding low envLuma across sharp edges
-        //    onto bright sky backgrounds (edgeStop -> 1.0 + asymmetric hiEnv = max(guidedEnv, ySrgb)),
-        //    eliminating white halo glow and vertical highlight flicker around backlit silhouettes!
-        float edgeStop = smoothstep(0.09, 0.24, abs(envLuma - ySrgb));
-        float guidedEnv = mix(envLuma, ySrgb, edgeStop);
-        float hiEnv = max(guidedEnv, ySrgb);
-        float regionHi = smoothstep(0.42, 0.74, hiEnv);
-        float pixelHi = smoothstep(0.50, 0.86, ySrgb);
-        float hiProtect = max(regionHi * 0.92, pixelHi * 0.90);
+        // Purely monotonic per-pixel Dual-Domain Smart HDR (zero dark cloud ring, zero white halo!).
+        float pixelHi = smoothstep(0.46, 0.84, ySrgb);
+        float hiProtect = pixelHi * 0.92;
         float evRestore = uEvPull * (1.0 - hiProtect);
 
-        float localDark = 1.0 - smoothstep(0.08, 0.46, guidedEnv);
-        float pixelDark = 1.0 - smoothstep(0.05, 0.52, ySrgb);
-        float shdWeight = pixelDark * mix(1.0, localDark, 0.35);
+        float shdWeight = 1.0 - smoothstep(0.05, 0.50, ySrgb);
         float blackProtect = smoothstep(0.008, 0.048, ySrgb);
         float shdStops = (uShadowLift * mix(1.08, 1.00, uwBoost) + faceFill + uToneA.y * 0.48) * shdWeight * blackProtect;
 
@@ -3319,9 +3313,9 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
             yHdr = 1.0;
         }
         float yMidSrgb = (yHdr > 0.0002) ? pow(clamp(yHdr, 0.0002, 1.0), 0.45454545) : 0.0;
-        float ettrRelaxBoost = clamp(uEvPull * 0.085, 0.0, 0.12) * (1.0 - regionHi * 0.75);
+        float ettrRelaxBoost = clamp(uEvPull * 0.085, 0.0, 0.12) * (1.0 - pixelHi * 0.75);
         float hdrRelax = clamp(mix(0.09, 0.025, uwBoost) + ettrRelaxBoost - uToneA.z * 0.24, -0.22, 0.38);
-        float hdrToe = clamp(mix(0.035, 0.012, uwBoost) + clamp(uEvPull * 0.025, 0.0, 0.035) * (1.0 - regionHi) + uToneA.y * 0.06, -0.05, 0.16);
+        float hdrToe = clamp(mix(0.035, 0.012, uwBoost) + clamp(uEvPull * 0.025, 0.0, 0.035) * (1.0 - pixelHi) + uToneA.y * 0.06, -0.05, 0.16);
         float ySoft = softContrastCurve(yMidSrgb, hdrRelax, hdrToe);
         yOutLin = (ySoft > 0.0002) ? pow(ySoft, 2.2) : 0.0;
     } else {
@@ -3339,7 +3333,7 @@ vec3 applyAppleTone(vec3 c, float envLuma, vec2 suv, bool hdrOn) {
     float sat = (mx - mn) / max(mx, 0.001);
     float neonGuard = 1.0 / (1.0 + max(0.0, sat - 0.72) * 0.28);
     float uwBoostC = clamp(uToneB.z, 0.0, 1.0);
-    float uwVibrance = uwBoostC * (0.07 + (1.0 - sat) * 0.11);
+    float uwVibrance = uwBoostC * (0.025 + (1.0 - sat) * 0.04);
     float satGain = clamp((1.0 + uwVibrance + uToneA.w * 0.30) * neonGuard, 0.40, 1.38);
 
     vec3 finalLin = max(vec3(0.0), mix(vec3(yOutLin), inGamut, satGain));

@@ -127,6 +127,11 @@ class CameraController(context: Context) {
     var ultraWide60FpsSupported: Boolean = false
         private set
 
+    /** Live-probed max 60fps width on the physical Ultra-Wide child (0 if unsupported). */
+    @Volatile
+    var ultraWide60FpsMaxWidth: Int = 0
+        private set
+
     /** True when a standalone auxiliary Ultra-Wide camera ID (separate from main) supports 60fps. */
     @Volatile
     var standaloneUw60FpsSupported: Boolean = false
@@ -178,6 +183,7 @@ class CameraController(context: Context) {
             null
         }
 
+        var uw60MaxW = 0
         ultraWide60FpsSupported = runCatching {
             val backChars = cameraManager.getCameraCharacteristics(mainId)
             val range = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -190,14 +196,17 @@ class CameraController(context: Context) {
             } else if (uwLogicalChild != null) {
                 val uwChars = cameraManager.getCameraCharacteristics(uwLogicalChild)
                 val uwMax60 = HardwareCapabilities.probeCamera(uwLogicalChild, uwChars).max60FpsWidth
+                uw60MaxW = uwMax60
                 // Accept either explicit physical-child 60fps OR parent logical 60fps on non-MTK
                 // HALs (Snapdragon/Exynos/Tensor often advertise 60fps on the logical parent only).
                 uwMax60 >= 1280 || (sensorMax60 >= 1280 && uwChars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES).orEmpty().any { it.upper >= 60 })
             } else {
                 // Zoom-ratio-driven logical UW (hidden physicalCameraIds): supported when logical main does 60fps.
+                uw60MaxW = sensorMax60
                 sensorMax60 >= 1280
             }
         }.getOrDefault(false)
+        ultraWide60FpsMaxWidth = uw60MaxW
 
         val separateUw = discovered.firstOrNull { !it.front && it.cameraId != mainId && it.zoomFactor < 0.95f }
         standaloneUw60FpsSupported = if (separateUw != null) {
@@ -220,6 +229,24 @@ class CameraController(context: Context) {
 
     fun supports60FpsVideo(): Boolean =
         mainBack60FpsMaxWidth >= 1280
+
+    /** Best 16:9 video size up to [maxWidth] that [physicalId] supports at [fps] (e.g. 1080p60 UW + 2K60 Main). */
+    fun maxVideoSizeForPhysical(physicalId: String, fps: Int, maxWidth: Int): Size = runCatching {
+        val c = cameraManager.getCameraCharacteristics(physicalId)
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@runCatching Size(1920, 1080)
+        val caps = HardwareCapabilities.probeCamera(physicalId, c)
+        val capW = if (fps >= HIGH_VIDEO_FPS && caps.max60FpsWidth >= 1280) {
+            minOf(maxWidth, caps.max60FpsWidth)
+        } else {
+            minOf(maxWidth, VIDEO_MAX_WIDTH)
+        }
+        val queryNs = if (fps >= HIGH_VIDEO_FPS && caps.max60FpsWidth > VIDEO_MAX_WIDTH) {
+            1_000_000_000L / DEFAULT_VIDEO_FPS
+        } else {
+            1_000_000_000L / fps.coerceAtLeast(1)
+        }
+        CameraSizeUtils.chooseVideoSize(map, queryNs, capW)
+    }.getOrDefault(Size(minOf(maxWidth, VIDEO_MAX_WIDTH), minOf(maxWidth, VIDEO_MAX_WIDTH) * 9 / 16))
 
     fun effectiveHighFpsMaxWidth(): Int =
         if (DeviceProfile.current.id == DeviceProfile.Id.UNIVERSAL) {

@@ -39,6 +39,8 @@ import androidx.core.view.updatePadding
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.zeez.zecam.ai.NpuPhotoEnhancer
+import com.zeez.zecam.audio.AudioEnhancer
+import com.zeez.zecam.audio.AudioTuning
 import com.zeez.zecam.camera.CameraController
 import com.zeez.zecam.camera.CameraController.Mode
 import com.zeez.zecam.camera.DeviceProfile
@@ -62,6 +64,7 @@ import com.zeez.zecam.databinding.ActivityMainBinding
 import com.zeez.zecam.hdr.ExifCopier
 import com.zeez.zecam.hdr.HdrMerger
 import com.zeez.zecam.hdr.MultiFrameDenoise
+import com.zeez.zecam.ui.AudioEnhancerPanel
 import com.zeez.zecam.ui.GridOverlayView
 import com.zeez.zecam.ui.ManualControlsPanel
 import com.zeez.zecam.ui.PhotoFilterPanel
@@ -86,8 +89,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var controlsPanel: ManualControlsPanel
     private lateinit var filterPanel: PhotoFilterPanel
     private lateinit var tonePanel: ToneTuningPanel
+    private lateinit var audioPanel: AudioEnhancerPanel
     private lateinit var zoomControl: ZoomControl
     private var toneTuning: ToneTuning = ToneTuning.DEFAULT
+    private var audioTuning: AudioTuning = AudioTuning.DEFAULT
+    private val audioEnhancer = AudioEnhancer()
 
     private val profile = DeviceProfile.current
     private var mode = Mode.PHOTO
@@ -349,9 +355,21 @@ class MainActivity : AppCompatActivity() {
             pipeline?.setToneTuning(updated)
             updateModeUi()
         }
+        audioTuning = AudioTuning.loadFrom(prefs)
+        audioEnhancer.setTuning(audioTuning)
+        audioPanel = AudioEnhancerPanel(
+            binding = binding,
+            initial = audioTuning,
+        ) { updated ->
+            audioTuning = updated
+            updated.saveTo(prefs)
+            audioEnhancer.setTuning(updated)
+            updateModeUi()
+        }
         controlsPanel.onSliderOpened = {
             filterPanel.dismiss()
             tonePanel.dismiss()
+            audioPanel.dismiss()
             updateModeUi()
         }
         camera.videoHdrEnabled = videoHdrEnabled
@@ -374,7 +392,15 @@ class MainActivity : AppCompatActivity() {
         binding.toneToggle.setOnClickListener {
             if (mode != Mode.VIDEO) return@setOnClickListener
             controlsPanel.dismissSlider()
+            audioPanel.dismiss()
             tonePanel.toggle()
+            updateModeUi()
+        }
+        binding.micToggle.setOnClickListener {
+            if (mode != Mode.VIDEO) return@setOnClickListener
+            controlsPanel.dismissSlider()
+            tonePanel.dismiss()
+            audioPanel.toggle()
             updateModeUi()
         }
         binding.watermarkToggle.setOnClickListener {
@@ -1286,7 +1312,12 @@ class MainActivity : AppCompatActivity() {
         binding.rawToggle.isSelected = rawEnabled
         // HDR/MFNR output a merged JPEG only, so RAW is greyed out while they're on.
         binding.rawToggle.alpha = if (processing != Processing.NONE) 0.35f else 1f
-        if (video) filterPanel.dismiss() else tonePanel.dismiss()
+        if (video) {
+            filterPanel.dismiss()
+        } else {
+            tonePanel.dismiss()
+            audioPanel.dismiss()
+        }
         val filterActive = photoFilter != PhotoFilter.NONE && photoFilterStrength > 0.01f
         binding.filterToggle.visibility = if (!video) View.VISIBLE else View.GONE
         binding.filterToggle.isSelected = filterActive || filterPanel.isOpen
@@ -1316,6 +1347,9 @@ class MainActivity : AppCompatActivity() {
         val nativeHlgActive = video && camera.hlg10Active
         binding.aiToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline && !nativeHlgActive)) View.VISIBLE else View.GONE
         binding.aiToggle.isSelected = aiEnhanceEnabled
+        binding.micToggle.visibility = if (video) View.VISIBLE else View.GONE
+        binding.micToggle.text = audioTuning.mode.chipLabel
+        binding.micToggle.isSelected = audioTuning.isEnabled || audioPanel.isOpen
         binding.toneToggle.visibility = if (video && !currentLens.front && profile.gpuVideoPipeline && !nativeHlgActive) View.VISIBLE else View.GONE
         binding.toneToggle.isSelected = !toneTuning.isDefault || tonePanel.isOpen
         binding.hdrToggle.visibility = if (!video || (!currentLens.front && profile.gpuVideoPipeline)) View.VISIBLE else View.GONE
@@ -1576,6 +1610,7 @@ class MainActivity : AppCompatActivity() {
                         videoRecorder?.release()
                         videoRecorder = it
                     }
+                    recorder.audioProcessor = audioEnhancer::process
                     // Always feed the OpenGL SDR pipeline Xiaomi/MediaTek's native calibrated Rec.709 ISP stream
                     // (feeding 10-bit HLG10 into an 8-bit SurfaceTexture causes harsh contrast & color shifts).
                     val useHlg10Pipeline = false
@@ -2247,6 +2282,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         try {
+            audioEnhancer.resetState()
+            audioEnhancer.setTuning(audioTuning)
+            recorder.audioProcessor = audioEnhancer::process
             recorder.start(
                 orientationHint = camera.captureOrientation(deviceOrientation),
                 withAudio = isGranted(Manifest.permission.RECORD_AUDIO),

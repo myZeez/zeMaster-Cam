@@ -85,6 +85,10 @@
     <string name="photo_saved_ai_zoom">AI Zoom %1$.1f× NPU tersimpan (%2$.1f dtk)</string>
     <string name="tone_chip">TONE</string>
     <string name="tone_reset">RESET</string>
+    <string name="mic_chip">MIC</string>
+    <string name="audio_mode_off">OFF</string>
+    <string name="audio_mode_indoor">INDOOR</string>
+    <string name="audio_mode_outdoor">OUTDOOR</string>
     <string name="flash_off">⚡</string>
     <string name="flash_auto">⚡A</string>
     <string name="flash_on">⚡ON</string>
